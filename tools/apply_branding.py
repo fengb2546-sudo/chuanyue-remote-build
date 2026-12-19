@@ -1,0 +1,5515 @@
+#!/usr/bin/env python3
+"""川岳远程 v5：基于 RustDesk 1.5.3 的品牌化 + 极致流畅度 + 拖拽传桌面 + 账号防掉线/记密码 + 免代理直连 + 一键更新 + 手机快捷栏。
+
+用法:
+  python3 apply_branding.py \
+    --src <rustdesk 源码目录> \
+    --icon <大图标PNG> \
+    [--icon-small <小尺寸简化PNG>] \
+    [--host remote.example.com] \
+    [--api-server https://remote.example.com] \
+    [--key <服务端公钥>] \
+    [--preview-dir <预览输出目录>]
+
+环境变量支持（当未传对应命令行参数时自动读取）:
+  CHUANYUE_SERVER_HOST   ID/中继服务器域名或 IP（必填，建议通过 Secrets 传入）
+  CHUANYUE_RELAY_SERVER  中继地址（默认留空，自动跟随 hbbs -r 下发）
+  CHUANYUE_API_SERVER    自建 API 地址（默认 "https://<host>"；传 "NONE" 可关闭）
+  CHUANYUE_LEGACY_HOSTS  可选，逗号分隔的历史域名/旧 IP 列表
+  CHUANYUE_PUB_KEY       服务端 Ed25519 公钥内容
+
+特点:
+  1. 可重复执行（已改过的地方会跳过）；任何预期锚点找不到都会报错退出，防止官方升级后静默漏改。
+  2. 流畅度优化写入 DEFAULT_SETTINGS / DEFAULT_DISPLAY_SETTINGS（非 OVERWRITE），
+     同时源码级修复无硬编主机（如 GT 1030）Auto 回落慢速 AOM AV1 的问题。
+  3. 远程桌面窗口原生支持拖拽文件/文件夹直传远程电脑桌面（Desktop）。
+  4. 主界面显眼登录入口 + 记住用户名密码 + 401 静默自动重登 + 消除审计重试 40 秒风暴。
+"""
+import argparse
+import base64
+import io
+import os
+import re
+import sys
+from pathlib import Path
+
+
+def _stdio_utf8():
+    """Windows CI 默认 cp1252，中文 print/sys.exit 会触发 UnicodeEncodeError。"""
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            try:
+                reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+
+
+_stdio_utf8()
+
+# ---- 品牌常量 ----
+APP_NAME = "ChuanyueRemote"          # 内部名：仅限 ASCII 字母数字（安装目录/服务名/IPC/URI 协议共用）
+DISPLAY_NAME = "川岳远程"             # 界面显示名
+DISPLAY_NAME_EN = "Chuanyue Remote"  # Windows RC 文件属性（1252 代码页，只放 ASCII）
+ANDROID_APP_ID = "com.chuanyue.remote"
+
+# 版本号自增基线：保留 Cargo.toml=1.5.3（维持协议与 MSI WiX 数字版本兼容），
+# 对 flutter/pubspec.yaml 注入 1.5.3-v<build_num>+<71+build_num>，同步到内置更新器
+CHUANYUE_BUILD = 16
+UPSTREAM_BASE_VERSION = "1.5.3"
+UPSTREAM_PUBSPEC_BUILD = 71
+
+# 默认服务器配置（公开构建仓不内置真实域名，必须由参数或 Secrets 传入）
+DEFAULT_HOST = ""
+
+# 流畅度默认预设（面向 2~3 人办公场景，兼顾无硬编旧卡与未来升级 NVENC/QuickSync 硬编显卡）
+# - enable-udp-punch=Y / enable-ipv6-punch=Y / enable-webrtc=Y（v13 全面开放 UDP/KCP + WebRTC ICE 并发打洞）
+# - direct-server=Y    : 同局域网与内置 EasyTier 真 P2P 虚拟网允许 21118 直连
+# - image_quality      : balanced（平衡画质，清晰度够办公且显著降低码率与软编压力）
+# - codec-preference   : auto（v4 已将回落链改为 HW H265 > HW H264 > SW VP8，无硬编走并行 VP8，有硬编自动吃满）
+# - custom-fps         : 24（v13 适配无硬编主机，避免 30fps 强压导致 1388kbps 下队列积压）
+DEFAULT_IMAGE_QUALITY = "balanced"
+DEFAULT_CODEC_PREF = "auto"
+DEFAULT_CUSTOM_FPS = "24"
+
+changed = []
+
+
+def rust_escape(s: str) -> str:
+    return s.replace("\\", "\\\\").replace('"', '\\"')
+
+
+def edit(path, pairs, src):
+    """逐条做精确字符串替换；已替换过的跳过；找不到就报错退出。"""
+    p = src / path
+    t = p.read_text(encoding="utf-8")
+    o = t
+    for old, new in pairs:
+        if new in t:
+            continue  # 已改过（先于 old in t 判断，避免 new 包含 old 时重复替换）
+        elif old in t:
+            t = t.replace(old, new)
+        else:
+            sys.exit(f"[失败] {path}: 找不到 {old!r}（官方代码可能变了，需要人工核对）")
+    if t != o:
+        p.write_text(t, encoding="utf-8")
+        changed.append(path)
+
+
+def build_default_settings_block(host: str, relay: str, api_server: str, pub_key: str) -> str:
+    entries = [
+        ("custom-rendezvous-server", host),
+        ("key", pub_key),
+        ("direct-server", "Y"),
+        ("ice-servers", f"stun:{host}:3478,stun:stun.miwifi.com:3478,stun:stun.chat.bilibili.com:3478,stun:stun.cloudflare.com:3478"),
+    ]
+    if relay:
+        entries.insert(1, ("relay-server", relay))
+    if api_server and api_server.upper() != "NONE":
+        idx = 2 if relay else 1
+        entries.insert(idx, ("api-server", api_server))
+    lines = ["pub static ref DEFAULT_SETTINGS: RwLock<HashMap<String, String>> = RwLock::new(HashMap::from(["]
+    for k, v in entries:
+        lines.append(f'        ("{rust_escape(k)}".to_owned(), "{rust_escape(v)}".to_owned()),')
+    lines.append("    ]));")
+    return "\n".join(lines)
+
+
+def build_default_local_settings_block() -> str:
+    entries = [
+        ("enable-udp-punch", "Y"),
+        ("enable-ipv6-punch", "Y"),
+        ("enable-tcp-punch", "Y"),
+        ("enable-webrtc", "Y"),
+    ]
+    lines = ["pub static ref DEFAULT_LOCAL_SETTINGS: RwLock<HashMap<String, String>> = RwLock::new(HashMap::from(["]
+    for k, v in entries:
+        lines.append(f'        ("{rust_escape(k)}".to_owned(), "{rust_escape(v)}".to_owned()),')
+    lines.append("    ]));")
+    return "\n".join(lines)
+
+
+def build_default_display_settings_block() -> str:
+    entries = [
+        ("image_quality", DEFAULT_IMAGE_QUALITY),
+        ("codec-preference", DEFAULT_CODEC_PREF),
+        ("custom-fps", DEFAULT_CUSTOM_FPS),
+    ]
+    lines = ["pub static ref DEFAULT_DISPLAY_SETTINGS: RwLock<HashMap<String, String>> = RwLock::new(HashMap::from(["]
+    for k, v in entries:
+        lines.append(f'        ("{rust_escape(k)}".to_owned(), "{rust_escape(v)}".to_owned()),')
+    lines.append("    ]));")
+    return "\n".join(lines)
+
+
+def text_changes(src: Path, host: str, relay: str, api_server: str, pub_key: str, android_controller_only: bool = False):
+    # 1) 内置服务器、API、公钥、内部名与流畅度默认预设
+    default_settings_new = build_default_settings_block(host, relay, api_server, pub_key)
+    default_local_new = build_default_local_settings_block()
+    default_display_new = build_default_display_settings_block()
+
+    edit("libs/hbb_common/src/config.rs", [
+        ('pub const RENDEZVOUS_SERVERS: &[&str] = &["rs-ny.rustdesk.com"];',
+         f'pub const RENDEZVOUS_SERVERS: &[&str] = &["{rust_escape(host)}"];'),
+        ('pub const RS_PUB_KEY: &str = "OeVuKk5nlHiXp+APNn0Y3pC1Iwpwn44JGqrQCsWqmBw=";',
+         f'pub const RS_PUB_KEY: &str = "{rust_escape(pub_key)}";'),
+        ('pub static ref APP_NAME: RwLock<String> = RwLock::new("RustDesk".to_owned());',
+         f'pub static ref APP_NAME: RwLock<String> = RwLock::new("{APP_NAME}".to_owned());'),
+        ('pub static ref DEFAULT_SETTINGS: RwLock<HashMap<String, String>> = Default::default();',
+         default_settings_new),
+        ('pub static ref DEFAULT_LOCAL_SETTINGS: RwLock<HashMap<String, String>> = Default::default();',
+         default_local_new),
+        ('pub static ref DEFAULT_DISPLAY_SETTINGS: RwLock<HashMap<String, String>> = Default::default();',
+         default_display_new),
+    ], src)
+
+    # 2) 翻译里的 "RustDesk" 显示成「川岳远程」（内部名保持 ASCII）
+    edit("src/lang.rs", [
+        ('                let app_name = crate::get_app_name();\n                if !app_name.contains("RustDesk") {',
+         f'                let app_name = "{DISPLAY_NAME}".to_owned(); // chuanyue: display name\n                if !app_name.contains("RustDesk") {{'),
+    ], src)
+
+    # 3) Windows 可执行文件属性 / 包元数据
+    edit("Cargo.toml", [
+        ('description = "RustDesk Remote Desktop"\ndefault-run',
+         f'description = "{DISPLAY_NAME_EN}"\ndefault-run'),
+        ('ProductName = "RustDesk"', f'ProductName = "{DISPLAY_NAME_EN}"'),
+        ('FileDescription = "RustDesk Remote Desktop"', f'FileDescription = "{DISPLAY_NAME_EN}"'),
+        ('OriginalFilename = "rustdesk.exe"', f'OriginalFilename = "{APP_NAME}.exe"'),
+        ('name = "RustDesk"\nidentifier = "com.carriez.rustdesk"',
+         f'name = "{APP_NAME}"\nidentifier = "{ANDROID_APP_ID}"'),
+    ], src)
+    edit("flutter/windows/runner/Runner.rc", [
+        ('VALUE "FileDescription", "RustDesk Remote Desktop" "\\0"',
+         f'VALUE "FileDescription", "{DISPLAY_NAME_EN}" "\\0"'),
+        ('VALUE "OriginalFilename", "rustdesk.exe" "\\0"',
+         f'VALUE "OriginalFilename", "{APP_NAME}.exe" "\\0"'),
+        ('VALUE "ProductName", "RustDesk" "\\0"',
+         f'VALUE "ProductName", "{DISPLAY_NAME_EN}" "\\0"'),
+    ], src)
+    edit("flutter/windows/runner/main.cpp", [
+        ('std::wstring app_name = L"RustDesk";', f'std::wstring app_name = L"{APP_NAME}";'),
+    ], src)
+
+    # 4) Android：应用名、包名（可与官方 RustDesk 共存）
+    edit("flutter/android/app/src/main/res/values/strings.xml", [
+        ('<string name="app_name">RustDesk</string>', f'<string name="app_name">{DISPLAY_NAME}</string>'),
+        ("when RustDesk screen sharing", f"when {DISPLAY_NAME} screen sharing"),
+        ("Keeps the RustDesk remote desktop", f"Keeps the {DISPLAY_NAME} remote desktop"),
+    ], src)
+    edit("flutter/android/app/build.gradle", [
+        ('applicationId "com.carriez.flutter_hbb"', f'applicationId "{ANDROID_APP_ID}"'),
+    ], src)
+    if not android_controller_only:
+        edit("flutter/android/app/src/main/AndroidManifest.xml", [
+            ('android:label="RustDesk"', 'android:label="@string/app_name"'),
+            ('android:label="RustDesk Input"', f'android:label="{DISPLAY_NAME} 输入"'),
+        ], src)
+        edit("flutter/android/app/src/main/kotlin/com/carriez/flutter_hbb/MainService.kt", [
+            ('const val DEFAULT_NOTIFY_TITLE = "RustDesk"', f'const val DEFAULT_NOTIFY_TITLE = "{DISPLAY_NAME}"'),
+        ], src)
+        edit("flutter/android/app/src/main/kotlin/com/carriez/flutter_hbb/BootReceiver.kt", [
+            ('"RustDesk is Open"', f'"{DISPLAY_NAME} 已启动"'),
+        ], src)
+
+    # 5) 手机首页标题
+    edit("flutter/lib/mobile/pages/home_page.dart", [
+        ("    return Text(bind.mainGetAppNameSync());\n  }\n}",
+         f"    return Text('{DISPLAY_NAME}');\n  }}\n}}"),
+    ], src)
+
+
+def apply_android_controller_only(src: Path):
+    """Android 纯控制端精简补丁：彻底移除手机被控专用权限/服务（无障碍/录屏/悬浮窗/开机自启），
+    避免国产手机反诈/安全管家误报“远程操作高风险”拦截安装；保留完整控电脑功能。"""
+    kt_dir = src / "flutter/android/app/src/main/kotlin/com/carriez/flutter_hbb"
+
+    # 1) 替换为干净的纯控制端 AndroidManifest.xml（并用 tools:node="remove" 防止插件反向合并高危权限）
+    clean_manifest = """<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools"
+    package="com.carriez.flutter_hbb">
+
+    <!-- 显式移除所有手机被控/反诈敏感权限，防止第三方依赖自动合并 -->
+    <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" tools:node="remove" />
+    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" tools:node="remove" />
+    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" tools:node="remove" />
+    <uses-permission android:name="android.permission.BIND_ACCESSIBILITY_SERVICE" tools:node="remove" />
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" tools:node="remove" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" tools:node="remove" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" tools:node="remove" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" tools:node="remove" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" tools:node="remove" />
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" tools:node="remove" />
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" tools:node="remove" />
+
+    <!-- 仅保留纯控制端所需基础权限 -->
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+
+    <queries>
+        <intent>
+            <action android:name="android.support.customtabs.action.CustomTabsService" />
+        </intent>
+    </queries>
+
+    <application
+        android:name=".MainApplication"
+        android:icon="@mipmap/ic_launcher"
+        android:label="@string/app_name"
+        android:roundIcon="@mipmap/ic_launcher"
+        android:supportsRtl="true">
+
+        <activity
+            android:name=".MainActivity"
+            android:configChanges="orientation|keyboardHidden|keyboard|screenSize|smallestScreenSize|locale|layoutDirection|fontScale|screenLayout|density|uiMode|navigation"
+            android:exported="true"
+            android:hardwareAccelerated="true"
+            android:launchMode="singleTop"
+            android:theme="@style/LaunchTheme"
+            android:windowSoftInputMode="adjustResize">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="rustdesk" />
+            </intent-filter>
+        </activity>
+
+        <meta-data
+            android:name="flutterEmbedding"
+            android:value="2" />
+    </application>
+
+</manifest>
+"""
+    manifest_path = src / "flutter/android/app/src/main/AndroidManifest.xml"
+    if not manifest_path.exists() or manifest_path.read_text(encoding="utf-8") != clean_manifest:
+        manifest_path.write_text(clean_manifest, encoding="utf-8")
+        changed.append("flutter/android/app/src/main/AndroidManifest.xml")
+
+    # 2) 删除无障碍配置 XML 资源
+    acc_xml = src / "flutter/android/app/src/main/res/xml/accessibility_service_config.xml"
+    if acc_xml.exists():
+        acc_xml.unlink()
+        changed.append("flutter/android/app/src/main/res/xml/accessibility_service_config.xml(deleted)")
+
+    # 3) 用极简桩类替换 5 个手机被控专用 Kotlin 组件，确保 DEX 层也无 AccessibilityService/MediaProjection/Overlay API
+    stubs = {
+        "InputService.kt": """package com.carriez.flutter_hbb
+
+// 纯控制端精简桩
+class InputService {
+    fun disableSelf() {}
+
+    companion object {
+        var ctx: InputService? = null
+        val isOpen: Boolean
+            get() = false
+    }
+}
+""",
+        "MainService.kt": """package com.carriez.flutter_hbb
+
+import android.app.Service
+import android.content.Intent
+import android.os.Binder
+import android.os.IBinder
+
+// 纯控制端精简桩
+class MainService : Service() {
+    inner class LocalBinder : Binder() {
+        fun getService(): MainService = this@MainService
+    }
+
+    private val binder = LocalBinder()
+
+    override fun onBind(intent: Intent?): IBinder = binder
+
+    fun startCapture(): Boolean = false
+    fun destroy() {}
+    fun checkMediaPermission(): Boolean = false
+    fun cancelNotification(id: Int) {}
+    fun onVoiceCallStarted(): Boolean = false
+    fun onVoiceCallClosed(): Boolean = false
+
+    companion object {
+        var isReady: Boolean = false
+        var isStart: Boolean = false
+    }
+}
+""",
+        "FloatingWindowService.kt": """package com.carriez.flutter_hbb
+
+import android.app.Service
+import android.content.Intent
+import android.os.IBinder
+
+// 纯控制端精简桩：不含悬浮窗逻辑
+class FloatingWindowService : Service() {
+    override fun onBind(intent: Intent?): IBinder? = null
+}
+""",
+        "BootReceiver.kt": """package com.carriez.flutter_hbb
+
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+
+// 纯控制端精简桩：不含开机自启广播
+class BootReceiver : BroadcastReceiver() {
+    override fun onReceive(context: Context?, intent: Intent?) {}
+}
+""",
+        "PermissionRequestTransparentActivity.kt": """package com.carriez.flutter_hbb
+
+import android.app.Activity
+import android.os.Bundle
+
+// 纯控制端精简桩：不含录屏授权请求
+class PermissionRequestTransparentActivity : Activity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        setResult(RESULT_CANCELED)
+        finish()
+    }
+}
+""",
+    }
+    for fname, content in stubs.items():
+        dst_kt = kt_dir / fname
+        if not dst_kt.exists() or dst_kt.read_text(encoding="utf-8") != content:
+            dst_kt.write_text(content, encoding="utf-8")
+            changed.append(f"flutter/android/app/src/main/kotlin/com/carriez/flutter_hbb/{fname}")
+
+    # 4) 清理 MainActivity.kt、common.kt、AudioRecordHandle.kt 中残留的被控端调用与 MediaProjection/无障碍引用
+    edit("flutter/android/app/src/main/kotlin/com/carriez/flutter_hbb/MainActivity.kt", [
+        ("""    private fun requestMediaProjection() {
+        val intent = Intent(this, PermissionRequestTransparentActivity::class.java).apply {
+            action = ACT_REQUEST_MEDIA_PROJECTION
+        }
+        startActivityForResult(intent, REQ_INVOKE_PERMISSION_ACTIVITY_MEDIA_PROJECTION)
+    }""",
+         """    private fun requestMediaProjection() {
+        Log.d(logTag, "controller-only build: screen sharing disabled")
+    }"""),
+        ("""    override fun onStart() {
+        super.onStart()
+        stopService(Intent(this, FloatingWindowService::class.java))
+    }""",
+         """    override fun onStart() {
+        super.onStart()
+    }"""),
+    ], src)
+
+    edit("flutter/android/app/src/main/kotlin/com/carriez/flutter_hbb/common.kt", [
+        ("""            // don't pass package name when launch ACTION_ACCESSIBILITY_SETTINGS
+            if (ACTION_ACCESSIBILITY_SETTINGS != action) {
+                data = Uri.parse("package:" + context.packageName)
+            }""",
+         """            data = Uri.parse("package:" + context.packageName)"""),
+    ], src)
+
+    edit("flutter/android/app/src/main/kotlin/com/carriez/flutter_hbb/AudioRecordHandle.kt", [
+        ("import android.media.projection.MediaProjection\n", ""),
+        ("mediaProjection: MediaProjection?", "mediaProjection: Any?"),
+        ("""        } else {
+            mediaProjection?.let {
+                var apcc = AudioPlaybackCaptureConfiguration.Builder(it)
+                .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
+                .addMatchingUsage(AudioAttributes.USAGE_ALARM)
+                .addMatchingUsage(AudioAttributes.USAGE_GAME)
+                .addMatchingUsage(AudioAttributes.USAGE_UNKNOWN).build();
+                builder.setAudioPlaybackCaptureConfig(apcc);
+            } ?: let {
+                Log.d(logTag, "createAudioRecorder failed, mediaProjection null")
+                return false
+            }
+        }""",
+         """        } else {
+            Log.d(logTag, "controller-only build: playback capture disabled")
+            return false
+        }"""),
+    ], src)
+
+
+def apply_v4_optimizations(src: Path):
+    """川岳远程 v4 五大源码增强：
+    1. 无硬编主机 Auto 强制优先 VP8（避免 GT 1030 掉进极慢 AOM AV1 软编）
+    2. 兼容 lejianwen/rustdesk-api 审计返回体，消除 40s 重试风暴
+    3. 远程桌面窗口原生拖拽文件/文件夹直传远程桌面（Desktop）
+    4. 记住用户名密码 + 401 静默重登
+    5. 桌面端与手机端主界面醒目登录入口
+    """
+    # 1) 编码器源码级根治：无硬编时 Auto 优先 VP8，有硬编依然走 H265/H264
+    edit("libs/scrap/src/common/codec.rs", [
+        ("""        // auto: h265 > h264 > av1/vp9/vp8
+        let av1_test = Config::get_option(base::config::keys::OPTION_AV1_TEST) != "N";
+        let mut auto_codec = if av1_useable && av1_test {
+            CodecFormat::AV1
+        } else {
+            CodecFormat::VP9
+        };
+        if h264_useable {
+            auto_codec = CodecFormat::H264;
+        }
+        if h265_useable {
+            auto_codec = CodecFormat::H265;
+        }
+        if auto_codec == CodecFormat::VP9 || auto_codec == CodecFormat::AV1 {
+            let mut system = System::new();
+            system.refresh_memory();
+            if vp8_useable && system.total_memory() <= 4 * 1024 * 1024 * 1024 {
+                // 4 Gb
+                auto_codec = CodecFormat::VP8
+            }
+        }""",
+         """        // chuanyue v4: auto prefers HW H265 > HW H264 > SW VP8 (avoid slow CPU AOM AV1/VP9 on GT 1030)
+        let av1_test = Config::get_option(base::config::keys::OPTION_AV1_TEST) != "N";
+        let mut auto_codec = if vp8_useable {
+            CodecFormat::VP8
+        } else if av1_useable && av1_test {
+            CodecFormat::AV1
+        } else {
+            CodecFormat::VP9
+        };
+        if h264_useable {
+            auto_codec = CodecFormat::H264;
+        }
+        if h265_useable {
+            auto_codec = CodecFormat::H265;
+        }"""),
+    ], src)
+
+    # 2) 审计接口兼容 + 远程桌面会话直接允许接收文件
+    edit("src/server/connection.rs", [
+        ("""                            if text.trim().is_empty() {
+                                return Ok(text);
+                            }""",
+         """                            let trimmed = text.trim();
+                            if trimmed.is_empty()
+                                || serde_json::from_str::<Value>(trimmed)
+                                    .ok()
+                                    .and_then(|v| v.get("code")?.as_i64())
+                                    == Some(0)
+                            {
+                                return Ok(text);
+                            }"""),
+        ("                    let mut handle_fa = self.file_transfer.is_some();",
+         "                    let mut handle_fa = self.file_transfer.is_some() || self.file;"),
+    ], src)
+
+    # 3) 被控端 CM 解析 __CHUANYUE_DESKTOP__/ 占位路径到当前桌面用户的真实 Desktop
+    edit("src/ui_cm_interface.rs", [
+        ("""#[cfg(not(any(target_os = "ios")))]
+async fn handle_fs(""",
+         """#[cfg(not(any(target_os = "ios")))]
+fn resolve_chuanyue_desktop_path(path: String) -> String {
+    const PREFIX_SLASH: &str = "__CHUANYUE_DESKTOP__/";
+    const PREFIX_BACKSLASH: &str = "__CHUANYUE_DESKTOP__\\\\";
+    let rel = if let Some(rest) = path.strip_prefix(PREFIX_SLASH) {
+        rest
+    } else if let Some(rest) = path.strip_prefix(PREFIX_BACKSLASH) {
+        rest
+    } else {
+        return path;
+    };
+    let mut dst = hbb_common::directories_next::UserDirs::new()
+        .and_then(|u| u.desktop_dir().map(|d| d.to_path_buf()))
+        .unwrap_or_else(|| {
+            let home = std::env::var_os("USERPROFILE")
+                .or_else(|| std::env::var_os("HOME"))
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("."));
+            home.join("Desktop")
+        });
+    for part in rel.split(['/', '\\\\']) {
+        if !part.is_empty() && part != "." && part != ".." {
+            dst.push(part);
+        }
+    }
+    dst.to_string_lossy().into_owned()
+}
+
+#[cfg(not(any(target_os = "ios")))]
+async fn handle_fs("""),
+        ("""        ipc::FS::CreateDir { path, id } => {
+            create_dir(path, id, tx).await;
+        }
+        ipc::FS::NewWrite {
+            path,
+            id,
+            file_num,
+            mut files,
+            overwrite_detection,
+            total_size,
+            conn_id,
+        } => {""",
+         """        ipc::FS::CreateDir { path, id } => {
+            let path = resolve_chuanyue_desktop_path(path);
+            create_dir(path, id, tx).await;
+        }
+        ipc::FS::NewWrite {
+            path,
+            id,
+            file_num,
+            mut files,
+            overwrite_detection,
+            total_size,
+            conn_id,
+        } => {
+            let path = resolve_chuanyue_desktop_path(path);"""),
+    ], src)
+
+    # 4) Flutter model.dart: 截获 jobId >= 900000 的桌面拖拽传文件进度/结果/同名覆盖确认事件
+    edit("flutter/lib/models/model.dart", [
+        ("""      } else if (name == 'job_progress') {
+        parent.target?.fileModel.jobController.tryUpdateJobProgress(evt);
+      } else if (name == 'job_done') {
+        bool? refresh =
+            await parent.target?.fileModel.jobController.jobDone(evt);
+        if (refresh == true) {
+          // many job done for delete directory
+          // todo: refresh may not work when confirm delete local directory
+          parent.target?.fileModel.refreshAll();
+        }
+      } else if (name == 'job_error') {
+        parent.target?.fileModel.handleJobError(evt);
+      } else if (name == 'override_file_confirm') {
+        parent.target?.fileModel.postOverrideFileConfirm(evt);""",
+         """      } else if (name == 'job_progress') {
+        final dropId = int.tryParse((evt['id'] ?? '').toString());
+        if (dropId != null && dropId >= 900000) {
+          parent.target?.onDropFileEvent?.call(name, evt);
+        } else {
+          parent.target?.fileModel.jobController.tryUpdateJobProgress(evt);
+        }
+      } else if (name == 'job_done') {
+        final dropId = int.tryParse((evt['id'] ?? '').toString());
+        if (dropId != null && dropId >= 900000) {
+          parent.target?.onDropFileEvent?.call(name, evt);
+        } else {
+          bool? refresh =
+              await parent.target?.fileModel.jobController.jobDone(evt);
+          if (refresh == true) {
+            // many job done for delete directory
+            // todo: refresh may not work when confirm delete local directory
+            parent.target?.fileModel.refreshAll();
+          }
+        }
+      } else if (name == 'job_error') {
+        final dropId = int.tryParse((evt['id'] ?? '').toString());
+        if (dropId != null && dropId >= 900000) {
+          parent.target?.onDropFileEvent?.call(name, evt);
+        } else {
+          parent.target?.fileModel.handleJobError(evt);
+        }
+      } else if (name == 'override_file_confirm') {
+        final dropId = int.tryParse((evt['id'] ?? '').toString());
+        if (dropId != null && dropId >= 900000) {
+          await bind.sessionSetConfirmOverrideFile(
+              sessionId: sessionId,
+              actId: dropId,
+              fileNum: int.tryParse((evt['file_num'] ?? '0').toString()) ?? 0,
+              needOverride: true,
+              remember: true,
+              isUpload: evt['is_upload'] == 'true');
+        } else {
+          parent.target?.fileModel.postOverrideFileConfirm(evt);
+        }"""),
+        ("""  final Map<int, TerminalModel> _terminalModels = {};""",
+         """  void Function(String name, Map<String, dynamic> evt)? onDropFileEvent;
+
+  // Terminal model registry for multiple terminals
+  final Map<int, TerminalModel> _terminalModels = {};"""),
+    ], src)
+
+    # 5) Windows 多窗口补注册 DesktopDropPlugin（修复独立远程桌面窗口无法接收拖拽文件）
+    edit("flutter/windows/runner/flutter_window.cpp", [
+        ("#include <desktop_multi_window/desktop_multi_window_plugin.h>",
+         "#include <desktop_multi_window/desktop_multi_window_plugin.h>\n#include <desktop_drop/desktop_drop_plugin.h>"),
+        ("""    FlutterGpuTextureRendererPluginCApiRegisterWithRegistrar(
+        registry->GetRegistrarForPlugin("FlutterGpuTextureRendererPluginCApi"));""",
+         """    FlutterGpuTextureRendererPluginCApiRegisterWithRegistrar(
+        registry->GetRegistrarForPlugin("FlutterGpuTextureRendererPluginCApi"));
+    DesktopDropPluginRegisterWithRegistrar(
+        registry->GetRegistrarForPlugin("DesktopDropPlugin"));"""),
+    ], src)
+
+    # 6) Desktop 远程画面支持直接拖放文件/文件夹发送到远程桌面（Desktop）
+    edit("flutter/lib/desktop/pages/remote_page.dart", [
+        ("import 'dart:async';\n",
+         "import 'dart:async';\nimport 'dart:io';\n\nimport 'package:desktop_drop/desktop_drop.dart';\n"),
+        ("  var _blockableOverlayState = BlockableOverlayState();",
+         """  var _blockableOverlayState = BlockableOverlayState();
+  final _isDraggingFiles = false.obs;
+  final _isRetryingDirect = false.obs;
+  final _dropStatusText = ''.obs;
+  int _dropNextJobId = 900001;
+  final Map<int, String> _dropJobNames = {};
+  Timer? _dropHideTimer;
+
+  Future<void> _handleRetryDirect() async {
+    if (_isRetryingDirect.isTrue) return;
+    _isRetryingDirect.value = true;
+    try {
+      final status = await bind.sessionPrepareRetryDirect(sessionId: sessionId);
+      if (status == 'proxy') {
+        showToast('当前代理设置限制直连，请检查「设置 -> 网络 -> 代理」');
+        return;
+      }
+      if (status == 'ws') {
+        showToast('当前使用 WebSocket 传输，直连受限');
+        return;
+      }
+      if (status == 'connecting') {
+        showToast('正在重连中，请稍候...');
+        return;
+      }
+      if (status == 'not_found') {
+        showToast('当前会话已关闭，请重新发起连接');
+        return;
+      }
+      if (status == 'ok_cleared') {
+        showToast('已解除该设备的强制中继锁定，正在重试直连...');
+      }
+      // 先将 waitForFirstImage 置 true，防止 imageReady 触发 dismissAll 秒关重连 Loading
+      _ffi.ffiModel.waitForFirstImage.value = true;
+      _ffi.ffiModel.reconnect(_ffi.dialogManager, sessionId, false);
+    } catch (e) {
+      showToast('重试直连失败：$e');
+    } finally {
+      Future.delayed(const Duration(milliseconds: 800), () {
+        if (mounted) {
+          _isRetryingDirect.value = false;
+        }
+      });
+    }
+  }"""),
+        ("    _ffi.ffiModel.updateEventListener(sessionId, widget.id);",
+         """    _ffi.ffiModel.updateEventListener(sessionId, widget.id);
+    _ffi.onDropFileEvent = _handleDropFileEvent;"""),
+        ("    _timer?.cancel();\n    _ffi.dialogManager.dismissAll();",
+         """    _timer?.cancel();
+    _dropHideTimer?.cancel();
+    _ffi.onDropFileEvent = null;
+    _ffi.dialogManager.dismissAll();"""),
+        ("""    return Scaffold(
+      backgroundColor: Theme.of(context).colorScheme.background,
+      body: Obx(() {
+        final imageReady = _ffi.ffiModel.pi.isSet.isTrue &&
+            _ffi.ffiModel.waitForFirstImage.isFalse;
+        if (imageReady) {
+          // If the privacy mode(disable physical displays) is switched,
+          // we should not dismiss the dialog immediately.
+          if (DateTime.now().difference(togglePrivacyModeTime) >
+              const Duration(milliseconds: 3000)) {
+            // `dismissAll()` is to ensure that the state is clean.
+            // It's ok to call dismissAll() here.
+            _ffi.dialogManager.dismissAll();
+            // Recreate the block state to refresh the state.
+            _blockableOverlayState = BlockableOverlayState();
+            _blockableOverlayState.applyFfi(_ffi);
+          }
+          // Block the whole `bodyWidget()` when dialog shows.
+          return BlockableOverlay(
+            underlying: bodyWidget(),
+            state: _blockableOverlayState,
+          );
+        } else {
+          // `_blockableOverlayState` is not recreated here.
+          // The toolbar's block state won't work properly when reconnecting, but that's okay.
+          return bodyWidget();
+        }
+      }),
+    );""",
+         """    return Scaffold(
+      backgroundColor: Theme.of(context).colorScheme.background,
+      body: DropTarget(
+        onDragEntered: (_) => _isDraggingFiles.value = true,
+        onDragExited: (_) => _isDraggingFiles.value = false,
+        onDragDone: (details) {
+          _isDraggingFiles.value = false;
+          _handleDropDone(details);
+        },
+        child: Stack(
+          children: [
+            Obx(() {
+              final imageReady = _ffi.ffiModel.pi.isSet.isTrue &&
+                  _ffi.ffiModel.waitForFirstImage.isFalse;
+              if (imageReady) {
+                // If the privacy mode(disable physical displays) is switched,
+                // we should not dismiss the dialog immediately.
+                if (DateTime.now().difference(togglePrivacyModeTime) >
+                    const Duration(milliseconds: 3000)) {
+                  // `dismissAll()` is to ensure that the state is clean.
+                  // It's ok to call dismissAll() here.
+                  _ffi.dialogManager.dismissAll();
+                  // Recreate the block state to refresh the state.
+                  _blockableOverlayState = BlockableOverlayState();
+                  _blockableOverlayState.applyFfi(_ffi);
+                }
+                // Block the whole `bodyWidget()` when dialog shows.
+                return BlockableOverlay(
+                  underlying: bodyWidget(),
+                  state: _blockableOverlayState,
+                );
+              } else {
+                // `_blockableOverlayState` is not recreated here.
+                // The toolbar's block state won't work properly when reconnecting, but that's okay.
+                return bodyWidget();
+              }
+            }),
+            Obx(() => _isDraggingFiles.value
+                ? IgnorePointer(
+                    child: Container(
+                      color: const Color(0x8800508F),
+                      alignment: Alignment.center,
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 28, vertical: 18),
+                        decoration: BoxDecoration(
+                          color: Colors.black87,
+                          borderRadius: BorderRadius.circular(12),
+                          border: Border.all(
+                              color: Colors.lightBlueAccent, width: 1.5),
+                        ),
+                        child: const Column(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Icon(Icons.file_upload_outlined,
+                                color: Colors.white, size: 42),
+                            SizedBox(height: 10),
+                            Text(
+                              '松开鼠标，直接发送文件到远程电脑「桌面」',
+                              style: TextStyle(
+                                  color: Colors.white,
+                                  fontSize: 16,
+                                  fontWeight: FontWeight.w600),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  )
+                : const SizedBox.shrink()),
+            Obx(() {
+              final msg = _dropStatusText.value;
+              if (msg.isEmpty) return const SizedBox.shrink();
+              return Positioned(
+                right: 16,
+                bottom: 16,
+                child: IgnorePointer(
+                  child: Material(
+                    color: Colors.transparent,
+                    child: Container(
+                      constraints: const BoxConstraints(maxWidth: 360),
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 14, vertical: 10),
+                      decoration: BoxDecoration(
+                        color: const Color(0xDD1E242B),
+                        borderRadius: BorderRadius.circular(8),
+                        border: Border.all(
+                            color: Colors.lightBlueAccent.withOpacity(0.5)),
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          const Icon(Icons.drive_folder_upload,
+                              color: Colors.lightBlueAccent, size: 18),
+                          const SizedBox(width: 8),
+                          Flexible(
+                            child: Text(
+                              msg,
+                              maxLines: 2,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(
+                                  color: Colors.white, fontSize: 13),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+              );
+            }),
+            Obx(() {
+              if (_ffi.ffiModel.pi.isSet.isFalse ||
+                  _ffi.ffiModel.waitForFirstImage.isTrue) {
+                return const SizedBox.shrink();
+              }
+              final tag = ConnectionTypeState.tag(widget.id);
+              if (!Get.isRegistered<ConnectionType>(tag: tag)) {
+                return const SizedBox.shrink();
+              }
+              final ct = ConnectionTypeState.find(widget.id);
+              if (ct.direct.value == kInvalidValueStr) {
+                return const SizedBox.shrink();
+              }
+              final isDirect = ct.direct.value == ConnectionType.strDirect;
+              final st = ct.stream_type.value;
+              String label;
+              if (isDirect) {
+                if (st == 'EasyTier-P2P') {
+                  label = '组网直连 · EasyTier P2P';
+                } else if (st.startsWith('WebRTC')) {
+                  label = 'P2P 直连 · $st';
+                } else if (st == 'UDP' || st == 'IPv6') {
+                  label = 'P2P 直连 · $st/KCP';
+                } else {
+                  label = '直连 · ${st.isEmpty ? 'TCP' : st}';
+                }
+              } else {
+                label = '中继连接 (${st.isEmpty ? 'Relay' : st})';
+              }
+              return Positioned(
+                top: 10,
+                left: 12,
+                child: Material(
+                  color: Colors.transparent,
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(
+                        horizontal: 10, vertical: 5),
+                    decoration: BoxDecoration(
+                      color: const Color(0xCC0F172A),
+                      borderRadius: BorderRadius.circular(999),
+                      border: Border.all(
+                        color: isDirect
+                            ? const Color(0x8810B981)
+                            : const Color(0x88EF4444),
+                      ),
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Container(
+                          width: 8,
+                          height: 8,
+                          decoration: BoxDecoration(
+                            color: isDirect
+                                ? const Color(0xFF10B981)
+                                : const Color(0xFFEF4444),
+                            shape: BoxShape.circle,
+                          ),
+                        ),
+                        const SizedBox(width: 6),
+                        Text(
+                          label,
+                          style: const TextStyle(
+                            color: Colors.white,
+                            fontSize: 12,
+                            fontWeight: FontWeight.w500,
+                          ),
+                        ),
+                        if (!isDirect) ...[
+                          const SizedBox(width: 8),
+                          Obx(() {
+                            final busy = _isRetryingDirect.isTrue;
+                            return InkWell(
+                              onTap: busy ? null : _handleRetryDirect,
+                              borderRadius: BorderRadius.circular(999),
+                              child: Container(
+                                padding: const EdgeInsets.symmetric(
+                                    horizontal: 8, vertical: 2),
+                                decoration: BoxDecoration(
+                                  color: busy
+                                      ? const Color(0xFF475569)
+                                      : const Color(0xFF2563EB),
+                                  borderRadius: BorderRadius.circular(999),
+                                ),
+                                child: Text(
+                                  busy ? '重连中...' : '重试直连',
+                                  style: const TextStyle(
+                                      color: Colors.white, fontSize: 11),
+                                ),
+                              ),
+                            );
+                          }),
+                        ],
+                      ],
+                    ),
+                  ),
+                ),
+              );
+            }),
+          ],
+        ),
+      ),
+    );"""),
+        ("""  @override
+  bool get wantKeepAlive => true;
+}
+
+/// Tracks view size and DPR to update CanvasModel.updateViewStyle()""",
+         """  @override
+  bool get wantKeepAlive => true;
+
+  void _handleDropDone(DropDoneDetails details) {
+    if (_ffi.ffiModel.pi.isSet.isFalse || details.files.isEmpty) {
+      return;
+    }
+    _dropHideTimer?.cancel();
+    for (final file in details.files) {
+      if (file.path.isEmpty) continue;
+      final jobId = _dropNextJobId++;
+      _dropJobNames[jobId] = file.name;
+      bool isDir = false;
+      try {
+        isDir = FileSystemEntity.isDirectorySync(file.path);
+      } catch (_) {}
+      bind.sessionSendFiles(
+        sessionId: sessionId,
+        actId: jobId,
+        path: file.path,
+        to: '__CHUANYUE_DESKTOP__/${file.name}',
+        fileNum: 0,
+        includeHidden: false,
+        isRemote: false,
+        isDir: isDir,
+      );
+    }
+    final firstName = details.files.first.name;
+    _dropStatusText.value = details.files.length == 1
+        ? '正在发送到远程桌面：$firstName'
+        : '正在发送 $firstName 等 ${details.files.length} 项到远程桌面...';
+  }
+
+  void _handleDropFileEvent(String name, Map<String, dynamic> evt) {
+    final jobId = int.tryParse((evt['id'] ?? '').toString());
+    if (jobId == null) return;
+    final fname = _dropJobNames[jobId] ?? '文件';
+    if (name == 'job_progress') {
+      final finished = double.tryParse((evt['finished_size'] ?? '0').toString()) ?? 0;
+      final mb = (finished / (1024 * 1024)).toStringAsFixed(1);
+      _dropStatusText.value = '正在发送到远程桌面：$fname（已传 ${mb} MB）';
+    } else if (name == 'job_done') {
+      _dropJobNames.remove(jobId);
+      _dropStatusText.value = '已发送到远程桌面：$fname';
+      _dropHideTimer?.cancel();
+      _dropHideTimer = Timer(const Duration(seconds: 4), () {
+        if (_dropJobNames.isEmpty) {
+          _dropStatusText.value = '';
+        }
+      });
+    } else if (name == 'job_error') {
+      _dropJobNames.remove(jobId);
+      final err = (evt['err'] ?? '').toString();
+      final hint = err.contains('__CHUANYUE_DESKTOP__') ||
+              err.contains('No such file') ||
+              err.contains('系统找不到指定')
+          ? '（请确认被控电脑也已升级到川岳远程 v7）'
+          : '';
+      _dropStatusText.value = '发送失败（$fname）：$err$hint';
+      _dropHideTimer?.cancel();
+      _dropHideTimer = Timer(const Duration(seconds: 5), () {
+        if (_dropJobNames.isEmpty) {
+          _dropStatusText.value = '';
+        }
+      });
+    }
+  }
+}
+
+/// Tracks view size and DPR to update CanvasModel.updateViewStyle()"""),
+    ], src)
+    # Fix missing closing brace note: _RemotePageState originally ends just before `class CursorPaint`, wait!
+    # Check if there is anything between build() and CursorPaint! We will verify in test_v4_branding.py!
+
+    # 6) 记住用户名和密码（login.dart）
+    edit("flutter/lib/common/widgets/login.dart", [
+        ("""Future<bool?> _openLoginDialog() async {
+  var username =
+      TextEditingController(text: UserModel.getLocalUserInfo()?['name'] ?? '');
+  var password = TextEditingController();""",
+         """Future<bool?> _openLoginDialog() async {
+  final savedUser = bind.mainGetLocalOption(key: 'cy_saved_user');
+  final savedPassB64 = bind.mainGetLocalOption(key: 'cy_saved_pass');
+  var savedPass = '';
+  if (savedPassB64.isNotEmpty) {
+    try {
+      savedPass = utf8.decode(base64Decode(savedPassB64));
+    } catch (_) {}
+  }
+  final initUser = UserModel.getLocalUserInfo()?['name'] ?? '';
+  var rememberCreds = bind.mainGetLocalOption(key: 'cy_remember_creds') != 'N';
+  var username =
+      TextEditingController(text: initUser.isNotEmpty ? initUser : savedUser);
+  var password = TextEditingController(text: savedPass);"""),
+        ("""        await handleLoginResponse(resp, true, close);""",
+         """        if (resp.access_token != null && resp.access_token!.isNotEmpty) {
+          if (rememberCreds) {
+            await bind.mainSetLocalOption(key: 'cy_remember_creds', value: 'Y');
+            await bind.mainSetLocalOption(
+                key: 'cy_saved_user', value: username.text.trim());
+            await bind.mainSetLocalOption(
+                key: 'cy_saved_pass',
+                value: base64Encode(utf8.encode(password.text)));
+          } else {
+            await bind.mainSetLocalOption(key: 'cy_remember_creds', value: 'N');
+            await bind.mainSetLocalOption(key: 'cy_saved_user', value: '');
+            await bind.mainSetLocalOption(key: 'cy_saved_pass', value: '');
+          }
+        }
+        await handleLoginResponse(resp, true, close);"""),
+        ("""          LoginWidgetUserPass(
+            username: username,
+            pass: password,
+            usernameMsg: usernameMsg,
+            passMsg: passwordMsg,
+            isInProgress: isInProgress,
+            curOP: curOP,
+            onLogin: onLogin,
+            userFocusNode: userFocusNode,
+          ),
+          thirdAuthWidget(),""",
+         """          LoginWidgetUserPass(
+            username: username,
+            pass: password,
+            usernameMsg: usernameMsg,
+            passMsg: passwordMsg,
+            isInProgress: isInProgress,
+            curOP: curOP,
+            onLogin: onLogin,
+            userFocusNode: userFocusNode,
+          ),
+          Row(
+            children: [
+              Checkbox(
+                value: rememberCreds,
+                onChanged: (v) {
+                  setState(() => rememberCreds = v ?? true);
+                },
+              ),
+              GestureDetector(
+                onTap: () {
+                  setState(() => rememberCreds = !rememberCreds);
+                },
+                child: const Text('记住用户名和密码（自动重登防掉线）'),
+              ),
+            ],
+          ),
+          thirdAuthWidget(),"""),
+    ], src)
+
+    # 7) 401 时静默自动重登，防止掉线踢出（user_model.dart）
+    edit("flutter/lib/models/user_model.dart", [
+        ("bool refreshingUser = false;",
+         "bool refreshingUser = false;\nbool _silentReloginInFlight = false;"),
+        ("""      if (status == 401 || status == 400) {
+        reset(resetOther: status == 401);
+        return;
+      }""",
+         """      if (status == 401 || status == 400) {
+        if (status == 401 &&
+            !_silentReloginInFlight &&
+            bind.mainGetLocalOption(key: 'cy_remember_creds') != 'N') {
+          final savedUser = bind.mainGetLocalOption(key: 'cy_saved_user').trim();
+          final savedPassB64 = bind.mainGetLocalOption(key: 'cy_saved_pass');
+          var savedPass = '';
+          if (savedPassB64.isNotEmpty) {
+            try {
+              savedPass = utf8.decode(base64Decode(savedPassB64));
+            } catch (_) {}
+          }
+          if (savedUser.isNotEmpty && savedPass.isNotEmpty) {
+            _silentReloginInFlight = true;
+            try {
+              final reloginResp = await login(LoginRequest(
+                  username: savedUser,
+                  password: savedPass,
+                  id: await bind.mainGetMyId(),
+                  uuid: await bind.mainGetUuid(),
+                  autoLogin: true,
+                  type: HttpType.kAuthReqTypeAccount));
+              if (reloginResp.access_token != null &&
+                  reloginResp.access_token!.isNotEmpty) {
+                await bind.mainSetLocalOption(
+                    key: 'access_token', value: reloginResp.access_token!);
+                await bind.mainSetLocalOption(
+                    key: 'user_info', value: jsonEncode(reloginResp.user ?? {}));
+                await updateOtherModels();
+                return;
+              }
+            } catch (e) {
+              debugPrint('Silent relogin failed: $e');
+            } finally {
+              _silentReloginInFlight = false;
+            }
+          }
+        }
+        reset(resetOther: status == 401);
+        return;
+      }"""),
+    ], src)
+
+    # 8) 桌面与手机端 UI 在 apply_v8_ui_overhaul 中统一构建（保留此处仅作 v4 账密与连接底座完成标记）
+
+
+# ---------------- v5 优化 ----------------
+def apply_v5_optimizations(src: Path, host: str, api_server: str, build_num: int = CHUANYUE_BUILD, legacy_hosts=None):
+    """川岳远程 v5+ 增强：
+    1. 请求 {host} 及历史域名/IP 强制绕过系统代理（彻底免疫代理冲突）
+    2. 递增 flutter/pubspec.yaml 原生版本号并与内置一键自动更新保持同步
+    3. 登录后默认直达「地址簿 / 我的设备」标签页
+    4. Android 纯控端远程画面右侧竖栏（对标 UU 远程，零新增系统权限）
+    """
+    ver_label = f"{UPSTREAM_BASE_VERSION}-v{build_num}"
+    pubspec_ver = f"{ver_label}+{UPSTREAM_PUBSPEC_BUILD + build_num}"
+
+    # 0) 递增 Flutter/Android/Windows 原生版本号（pubspec.yaml）
+    edit("flutter/pubspec.yaml", [
+        (f"version: {UPSTREAM_BASE_VERSION}+{UPSTREAM_PUBSPEC_BUILD}",
+         f"version: {pubspec_ver}"),
+    ], src)
+    api_base = (api_server or "").strip().rstrip("/")
+    if not api_base or api_base.upper() == "NONE":
+        manifest_url = f"https://{host}/releases/latest.json"
+    else:
+        manifest_url = f"{api_base}/releases/latest.json"
+
+    # 1) 源码级绕过系统代理（flutter/lib/utils/http_service.dart）
+    _direct_hosts = []
+    for _dh in [host] + list(legacy_hosts or []):
+        _dh = _dh.strip()
+        if _dh and _dh not in _direct_hosts:
+            _direct_hosts.append(_dh)
+    _direct_expr = " || ".join(f"url.host == '{_dh}'" for _dh in _direct_hosts)
+    edit("flutter/lib/utils/http_service.dart", [
+        ("""    // Use Rust HTTP implementation for non-web platforms for consistency.
+    var useFlutterHttp = (isWeb || kIsWeb);
+    if (!useFlutterHttp) {
+      final enableFlutterHttpOnRust =
+          mainGetLocalBoolOptionSync(kOptionEnableFlutterHttpOnRust);
+      // Use flutter http if:
+      // Not `enableFlutterHttpOnRust` and no proxy is set
+      useFlutterHttp =
+          !(enableFlutterHttpOnRust || await bind.mainGetProxyStatus());
+    }""",
+         f"""    // Use Rust HTTP implementation for non-web platforms for consistency.
+    var useFlutterHttp = (isWeb || kIsWeb);
+    final isChuanyueDirectHost =
+        {_direct_expr};
+    if (!useFlutterHttp && !isChuanyueDirectHost) {{
+      final enableFlutterHttpOnRust =
+          mainGetLocalBoolOptionSync(kOptionEnableFlutterHttpOnRust);
+      // Use flutter http if:
+      // Not `enableFlutterHttpOnRust` and no proxy is set
+      useFlutterHttp =
+          !(enableFlutterHttpOnRust || await bind.mainGetProxyStatus());
+    }}"""),
+    ], src)
+
+    # 2) 生成 chuanyue_updater.dart（幂等）
+    updater_code = f"""import 'dart:convert';
+import 'dart:io';
+
+import 'package:flutter/foundation.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter_hbb/common.dart';
+import 'package:flutter_hbb/utils/http_service.dart' as cy_http;
+import 'package:url_launcher/url_launcher.dart';
+
+const int kChuanyueBuild = {build_num};
+const String kChuanyueVersionLabel = '{ver_label}';
+const String kChuanyueUpdateManifestUrl = '{manifest_url}';
+
+bool _cyUpdateCheckRunning = false;
+bool _cySilentCheckedOnce = false;
+
+Future<void> checkChuanyueUpdate(BuildContext context,
+    {{bool silent = true}}) async {{
+  if (_cyUpdateCheckRunning) return;
+  if (silent && _cySilentCheckedOnce) return;
+  _cyUpdateCheckRunning = true;
+  if (silent) {{
+    _cySilentCheckedOnce = true;
+  }}
+  try {{
+    final resp = await cy_http.HttpService().sendRequest(
+      Uri.parse(kChuanyueUpdateManifestUrl),
+      cy_http.HttpMethod.get,
+    );
+    if (resp.statusCode != 200) {{
+      if (!silent) {{
+        showToast('检查更新失败（HTTP ${{resp.statusCode}}）');
+      }}
+      return;
+    }}
+    final data = jsonDecode(utf8.decode(resp.bodyBytes));
+    if (data is! Map<String, dynamic>) return;
+    final platformBuildKey =
+        (!kIsWeb && Platform.isWindows) ? 'windows_build' : 'android_build';
+    final remoteBuild =
+        int.tryParse('${{data[platformBuildKey] ?? data['build'] ?? 0}}') ?? 0;
+    final remoteVersion = (data['version'] ?? '').toString().trim();
+    final notes = (data['notes'] ?? '').toString().trim();
+    final winUrl = (data['windows_exe_url'] ?? '').toString().trim();
+    final apkUrl = (data['android_apk_url'] ?? '').toString().trim();
+
+    if (remoteBuild <= kChuanyueBuild) {{
+      if (!silent) {{
+        showToast('当前已是最新版本（$kChuanyueVersionLabel）');
+      }}
+      return;
+    }}
+
+    if (!context.mounted) return;
+    final downloadUrl =
+        (!kIsWeb && Platform.isWindows) ? winUrl : apkUrl;
+    if (downloadUrl.isEmpty) return;
+
+    await showDialog<void>(
+      context: context,
+      barrierDismissible: true,
+      builder: (ctx) => _ChuanyueUpdateDialog(
+        version: remoteVersion.isNotEmpty ? remoteVersion : 'v$remoteBuild',
+        notes: notes,
+        downloadUrl: downloadUrl,
+      ),
+    );
+  }} catch (e) {{
+    if (!silent) {{
+      showToast('检查更新出错：$e');
+    }}
+  }} finally {{
+    _cyUpdateCheckRunning = false;
+  }}
+}}
+
+class _ChuanyueUpdateDialog extends StatefulWidget {{
+  final String version;
+  final String notes;
+  final String downloadUrl;
+
+  const _ChuanyueUpdateDialog({{
+    required this.version,
+    required this.notes,
+    required this.downloadUrl,
+  }});
+
+  @override
+  State<_ChuanyueUpdateDialog> createState() => _ChuanyueUpdateDialogState();
+}}
+
+class _ChuanyueUpdateDialogState extends State<_ChuanyueUpdateDialog> {{
+  bool _downloading = false;
+  double _progress = 0;
+  String _status = '';
+
+  Future<void> _startUpdate() async {{
+    if (!kIsWeb && Platform.isAndroid) {{
+      final uri = Uri.tryParse(widget.downloadUrl);
+      if (uri != null) {{
+        await launchUrl(uri, mode: LaunchMode.externalApplication);
+      }}
+      if (mounted) Navigator.of(context).pop();
+      return;
+    }}
+
+    if (!kIsWeb && Platform.isWindows) {{
+      setState(() {{
+        _downloading = true;
+        _progress = 0;
+        _status = '正在直连下载新版安装包...';
+      }});
+      final client = HttpClient()..findProxy = ((_) => 'DIRECT');
+      try {{
+        final req = await client.getUrl(Uri.parse(widget.downloadUrl));
+        final resp = await req.close();
+        if (resp.statusCode != 200) {{
+          throw HttpException('HTTP ${{resp.statusCode}}');
+        }}
+        final safeVer = widget.version.replaceAll(RegExp(r'[^a-zA-Z0-9._-]'), '_');
+        final savePath =
+            '${{Directory.systemTemp.path}}\\\\ChuanyueRemote-update-$safeVer.exe';
+        final sink = File(savePath).openWrite();
+        final total = resp.contentLength;
+        int received = 0;
+        await for (final chunk in resp) {{
+          sink.add(chunk);
+          received += chunk.length;
+          if (mounted) {{
+            setState(() {{
+              _progress = total > 0 ? (received / total).clamp(0.0, 1.0) : 0;
+              final mb = (received / (1024 * 1024)).toStringAsFixed(1);
+              _status = total > 0
+                  ? '正在下载：$mb MB (${{(_progress * 100).toStringAsFixed(0)}}%)'
+                  : '正在下载：$mb MB';
+            }});
+          }}
+        }}
+        await sink.flush();
+        await sink.close();
+        if (!mounted) return;
+        setState(() => _status = '下载完成，正在启动安装程序...');
+        await Process.start(
+          savePath,
+          [],
+          mode: ProcessStartMode.detached,
+          runInShell: true,
+        );
+        if (mounted) {{
+          Navigator.of(context).pop();
+          showToast('已启动新版安装程序，请按提示完成覆盖安装');
+        }}
+      }} catch (e) {{
+        if (mounted) {{
+          setState(() {{
+            _downloading = false;
+            _status = '下载失败：$e';
+          }});
+        }}
+      }} finally {{
+        client.close(force: true);
+      }}
+      return;
+    }}
+
+    final uri = Uri.tryParse(widget.downloadUrl);
+    if (uri != null) {{
+      await launchUrl(uri, mode: LaunchMode.externalApplication);
+    }}
+    if (mounted) Navigator.of(context).pop();
+  }}
+
+  @override
+  Widget build(BuildContext context) {{
+    return AlertDialog(
+      title: Text('发现川岳远程新版本：${{widget.version}}'),
+      content: SizedBox(
+        width: 380,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text('当前版本：$kChuanyueVersionLabel',
+                style: const TextStyle(fontSize: 12, color: Colors.grey)),
+            const SizedBox(height: 8),
+            if (widget.notes.isNotEmpty)
+              Text(widget.notes, style: const TextStyle(fontSize: 13.5)),
+            if (_downloading || _status.isNotEmpty) ...[
+              const SizedBox(height: 14),
+              if (_downloading)
+                LinearProgressIndicator(value: _progress > 0 ? _progress : null),
+              const SizedBox(height: 6),
+              Text(_status, style: const TextStyle(fontSize: 12)),
+            ],
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: _downloading ? null : () => Navigator.of(context).pop(),
+          child: const Text('稍后'),
+        ),
+        ElevatedButton.icon(
+          onPressed: _downloading ? null : _startUpdate,
+          icon: const Icon(Icons.download, size: 16),
+          label: const Text('立即一键更新'),
+        ),
+      ],
+    );
+  }}
+}}
+"""
+    updater_path = src / "flutter/lib/common/widgets/chuanyue_updater.dart"
+    updater_path.parent.mkdir(parents=True, exist_ok=True)
+    if not updater_path.exists() or updater_path.read_text(encoding="utf-8") != updater_code:
+        updater_path.write_text(updater_code, encoding="utf-8")
+        changed.append("flutter/lib/common/widgets/chuanyue_updater.dart")
+
+    # 3) 登录后默认直达「地址簿 / 我的设备」标签页
+    edit("flutter/lib/models/peer_tab_model.dart", [
+        ("""    // init currentTab
+    _currentTab =
+        int.tryParse(bind.getLocalFlutterOption(k: kOptionPeerTabIndex)) ?? 0;""",
+         """    // init currentTab
+    final savedTabOpt = bind.getLocalFlutterOption(k: kOptionPeerTabIndex);
+    final hasToken = bind.mainGetLocalOption(key: 'access_token').isNotEmpty;
+    if (savedTabOpt.isEmpty &&
+        hasToken &&
+        PeerTabIndex.ab.index < isVisibleEnabled.length &&
+        isVisibleEnabled[PeerTabIndex.ab.index]) {
+      _currentTab = PeerTabIndex.ab.index;
+    } else {
+      _currentTab = int.tryParse(savedTabOpt) ?? 0;
+    }"""),
+    ], src)
+
+
+# ---------------- v8 前端全面升级（对标 UU 远程双端 + 手机旋转与比例修复） ----------------
+def apply_v8_ui_overhaul(src: Path, android_controller_only: bool = False):
+    # 1) 全局主题美化（清爽浅灰蓝面板 + 统一现代蓝强调色）
+    edit("flutter/lib/common.dart", [
+        ("""  static const Color grayBg = Color(0xFFEFEFF2);
+  static const Color accent = Color(0xFF0071FF);
+  static const Color accent50 = Color(0x770071FF);
+  static const Color accent80 = Color(0xAA0071FF);
+  static const Color canvasColor = Color(0xFF212121);
+  static const Color border = Color(0xFFCCCCCC);""",
+         """  static const Color grayBg = Color(0xFFF4F6FA);
+  static const Color accent = Color(0xFF2563EB);
+  static const Color accent50 = Color(0x772563EB);
+  static const Color accent80 = Color(0xAA2563EB);
+  static const Color canvasColor = Color(0xFF101319);
+  static const Color border = Color(0xFFE2E8F0);"""),
+        ("""  static const Color button = Color(0xFF2C8CFF);""",
+         """  static const Color button = Color(0xFF2563EB);"""),
+    ], src)
+
+    # 2) 生成桌面端 UU 风格双栏工作台（独立模块化文件，幂等写入）
+    desktop_ws = r"""import 'dart:async';
+import 'dart:io';
+
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_hbb/common.dart';
+import 'package:flutter_hbb/common/widgets/autocomplete.dart';
+import 'package:flutter_hbb/common/widgets/chuanyue_updater.dart';
+import 'package:flutter_hbb/common/widgets/login.dart';
+import 'package:flutter_hbb/consts.dart';
+import 'package:flutter_hbb/desktop/pages/connection_page.dart';
+import 'package:flutter_hbb/desktop/pages/desktop_tab_page.dart';
+import 'package:flutter_hbb/models/model.dart';
+import 'package:flutter_hbb/models/peer_model.dart';
+import 'package:flutter_hbb/models/platform_model.dart';
+import 'package:flutter_hbb/models/server_model.dart';
+import 'package:get/get.dart';
+import 'package:provider/provider.dart';
+
+class ChuanyueDesktopWorkspace extends StatefulWidget {
+  const ChuanyueDesktopWorkspace({Key? key}) : super(key: key);
+
+  @override
+  State<ChuanyueDesktopWorkspace> createState() =>
+      _ChuanyueDesktopWorkspaceState();
+}
+
+class _ChuanyueDesktopWorkspaceState extends State<ChuanyueDesktopWorkspace> {
+  final AllPeersLoader _peersLoader = AllPeersLoader();
+  final TextEditingController _assistIdController = TextEditingController();
+  Timer? _onlinePollTimer;
+
+  String _navMode = 'device'; // 'device' | 'all' | 'assist'
+  String _selectedPeerId = '';
+  bool _myDevicesExpanded = true;
+  bool _assistExpanded = true;
+  final Map<String, String> _aliasOverrides = {};
+
+  @override
+  void initState() {
+    super.initState();
+    _peersLoader.init(setState);
+    _peersLoader.getAllPeers();
+    _onlinePollTimer = Timer.periodic(const Duration(seconds: 8), (_) {
+      if (!mounted) return;
+      final ids = _collectPeers()
+          .map((e) => e.id)
+          .where((id) => id.isNotEmpty)
+          .take(30)
+          .toList();
+      if (ids.isNotEmpty) {
+        bind.queryOnlines(ids: ids);
+      }
+    });
+  }
+
+  @override
+  void dispose() {
+    _onlinePollTimer?.cancel();
+    _peersLoader.clear();
+    _assistIdController.dispose();
+    super.dispose();
+  }
+
+  List<Peer> _collectPeers() {
+    final map = <String, Peer>{};
+    void addAll(Iterable<Peer> items) {
+      for (final p in items) {
+        if (p.id.isEmpty) continue;
+        final cur = map[p.id];
+        if (cur == null) {
+          map[p.id] = Peer.copy(p);
+        } else {
+          final merged = Peer.copy(p.online && !cur.online ? p : cur);
+          merged.online = cur.online || p.online;
+          if (cur.alias.trim().isNotEmpty) {
+            merged.alias = cur.alias;
+          } else if (p.alias.trim().isNotEmpty) {
+            merged.alias = p.alias;
+          }
+          map[p.id] = merged;
+        }
+      }
+    }
+
+    addAll(gFFI.abModel.allPeers());
+    addAll(_peersLoader.peers);
+    final list = map.values.toList();
+    list.sort((a, b) {
+      if (a.online != b.online) return a.online ? -1 : 1;
+      return _displayPeerName(a).compareTo(_displayPeerName(b));
+    });
+    return list;
+  }
+
+  String _displayPeerName(Peer p) {
+    if (_aliasOverrides.containsKey(p.id)) {
+      final ov = (_aliasOverrides[p.id] ?? '').trim();
+      if (ov.isNotEmpty) return ov;
+      if (p.hostname.trim().isNotEmpty) return p.hostname.trim();
+      if (p.username.trim().isNotEmpty) return p.username.trim();
+      return p.id;
+    }
+    if (p.alias.trim().isNotEmpty) return p.alias.trim();
+    if (p.hostname.trim().isNotEmpty) return p.hostname.trim();
+    if (p.username.trim().isNotEmpty) return p.username.trim();
+    return p.id;
+  }
+
+  Future<void> _showRenamePeerDialog(BuildContext context, Peer peer) async {
+    var oldName = '';
+    if (_aliasOverrides.containsKey(peer.id)) {
+      oldName = (_aliasOverrides[peer.id] ?? '').trim();
+    } else if (peer.alias.trim().isNotEmpty) {
+      oldName = peer.alias.trim();
+    } else {
+      try {
+        oldName = (await bind.mainGetPeerOption(id: peer.id, key: 'alias')).trim();
+      } catch (_) {}
+    }
+    if (!mounted) return;
+    final ctrl = TextEditingController(text: oldName);
+    ctrl.selection = TextSelection(baseOffset: 0, extentOffset: oldName.length);
+
+    final confirmed = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('修改设备备注'),
+        content: SizedBox(
+          width: 340,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                '设备 ID：${peer.id}' +
+                    (peer.hostname.trim().isNotEmpty ? '（${peer.hostname.trim()}）' : ''),
+                style: const TextStyle(fontSize: 12.5, color: Color(0xFF64748B)),
+              ),
+              const SizedBox(height: 12),
+              TextField(
+                controller: ctrl,
+                autofocus: true,
+                decoration: const InputDecoration(
+                  hintText: '输入备注名称（留空恢复默认主机名）',
+                  border: OutlineInputBorder(),
+                  isDense: true,
+                ),
+                onSubmitted: (v) => Navigator.of(ctx).pop(v.trim()),
+              ),
+            ],
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(null),
+            child: const Text('取消'),
+          ),
+          ElevatedButton(
+            onPressed: () => Navigator.of(ctx).pop(ctrl.text.trim()),
+            child: const Text('保存'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed == null) return;
+    final newName = confirmed.trim();
+    if (mounted) {
+      setState(() => _aliasOverrides[peer.id] = newName);
+    }
+    try {
+      if (gFFI.abModel.idContainByCurrent(peer.id)) {
+        await gFFI.abModel.changeAlias(id: peer.id, alias: newName);
+      } else {
+        for (final ab in gFFI.abModel.addressbooks.values) {
+          if (ab.canWrite() && ab.peers.any((e) => e.id == peer.id)) {
+            await ab.changeAlias(id: peer.id, alias: newName);
+            ab.peers.refresh();
+          }
+        }
+      }
+    } catch (_) {}
+    try {
+      await bind.mainSetPeerAlias(id: peer.id, alias: newName);
+      await bind.mainLoadRecentPeers();
+      await bind.mainLoadFavPeers();
+    } catch (_) {}
+    _peersLoader.getAllPeers();
+    showToast(newName.isEmpty ? '已恢复默认设备名' : '已将备注修改为：$newName');
+  }
+
+  IconData _platformIcon(Peer p) {
+    final plat = p.platform.toLowerCase();
+    if (plat.contains('android') || plat.contains('ios')) {
+      return Icons.smartphone_rounded;
+    }
+    if (plat.contains('mac')) return Icons.laptop_mac_rounded;
+    if (plat.contains('linux')) return Icons.dns_rounded;
+    return Icons.desktop_windows_rounded;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final isOutgoingOnly = bind.isOutgoingOnly();
+    return ChangeNotifierProvider.value(
+      value: gFFI.serverModel,
+      child: Obx(() {
+        // Trigger rebuild when address book, alias or logged-in user changes
+        final _ = gFFI.abModel.currentAbPeers.toList();
+        final __ = gFFI.abModel.addressbooks.length;
+        final uname = gFFI.userModel.userName.value.trim();
+        final peers = _collectPeers();
+
+        Peer? activePeer;
+        if (peers.isNotEmpty) {
+          activePeer = peers.firstWhere(
+            (p) => p.id == _selectedPeerId,
+            orElse: () => peers.first,
+          );
+        }
+
+        return Container(
+          color: const Color(0xFFFFFFFF),
+          child: Row(
+            children: [
+              _buildSidebar(context, uname, peers, activePeer, isOutgoingOnly),
+              Container(width: 1, color: const Color(0xFFE5EAF2)),
+              Expanded(
+                child: Column(
+                  children: [
+                    Expanded(
+                      child: IndexedStack(
+                        index: _navMode == 'all'
+                            ? 1
+                            : (_navMode == 'assist' || activePeer == null)
+                                ? 2
+                                : 0,
+                        children: [
+                          activePeer != null
+                              ? _buildPeerHeroStage(
+                                  context, activePeer, isOutgoingOnly)
+                              : const SizedBox.shrink(),
+                          Container(
+                            color: Colors.white,
+                            child: ConnectionPage(),
+                          ),
+                          _buildAssistStage(context, uname, isOutgoingOnly),
+                        ],
+                      ),
+                    ),
+                    if (!isOutgoingOnly) ...[
+                      Container(height: 1, color: const Color(0xFFEFF3F8)),
+                      Container(
+                        color: const Color(0xFFFAFCFF),
+                        child: OnlineStatusWidget(),
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+            ],
+          ),
+        );
+      }),
+    );
+  }
+
+  Widget _buildSidebar(BuildContext context, String uname, List<Peer> peers,
+      Peer? activePeer, bool isOutgoingOnly) {
+    final isLogged = uname.isNotEmpty;
+    return Container(
+      width: 242,
+      color: const Color(0xFFF4F6FA),
+      child: Column(
+        children: [
+          // Top account card
+          Container(
+            padding: const EdgeInsets.fromLTRB(14, 14, 14, 10),
+            child: Row(
+              children: [
+                Expanded(
+                  child: isLogged
+                      ? InkWell(
+                          onTap: () => loginDialog(),
+                          borderRadius: BorderRadius.circular(10),
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(
+                                horizontal: 10, vertical: 8),
+                            decoration: BoxDecoration(
+                              color: Colors.white,
+                              borderRadius: BorderRadius.circular(10),
+                              border:
+                                  Border.all(color: const Color(0xFFE2E8F0)),
+                            ),
+                            child: Row(
+                              children: [
+                                Container(
+                                  width: 8,
+                                  height: 8,
+                                  decoration: const BoxDecoration(
+                                    color: Color(0xFF10B981),
+                                    shape: BoxShape.circle,
+                                  ),
+                                ),
+                                const SizedBox(width: 8),
+                                Expanded(
+                                  child: Text(
+                                    uname,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: const TextStyle(
+                                      fontSize: 13,
+                                      fontWeight: FontWeight.w600,
+                                      color: Color(0xFF1E293B),
+                                    ),
+                                  ),
+                                ),
+                                Text(
+                                  kChuanyueVersionLabel,
+                                  style: const TextStyle(
+                                    fontSize: 10.5,
+                                    color: Color(0xFF64748B),
+                                  ),
+                                ),
+                                const SizedBox(width: 6),
+                                InkWell(
+                                  onTap: () => gFFI.userModel.logOut(),
+                                  child: const Tooltip(
+                                    message: '退出登录',
+                                    child: Icon(Icons.logout_rounded,
+                                        size: 15, color: Color(0xFF94A3B8)),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        )
+                      : ElevatedButton.icon(
+                          icon: const Icon(Icons.login_rounded, size: 16),
+                          label: Text('登录川岳账号 ($kChuanyueVersionLabel)',
+                              style: const TextStyle(fontSize: 12.5)),
+                          style: ElevatedButton.styleFrom(
+                            backgroundColor: const Color(0xFF2563EB),
+                            foregroundColor: Colors.white,
+                            elevation: 0,
+                            padding: const EdgeInsets.symmetric(
+                                vertical: 10, horizontal: 12),
+                            shape: RoundedRectangleBorder(
+                                borderRadius: BorderRadius.circular(10)),
+                          ),
+                          onPressed: () => loginDialog(),
+                        ),
+                ),
+              ],
+            ),
+          ),
+          // Scrollable nav tree
+          Expanded(
+            child: ListView(
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 2),
+              children: [
+                _sectionHeader(
+                  icon: Icons.devices_rounded,
+                  title: '我的设备',
+                  expanded: _myDevicesExpanded,
+                  onTap: () =>
+                      setState(() => _myDevicesExpanded = !_myDevicesExpanded),
+                ),
+                if (_myDevicesExpanded) ...[
+                  if (peers.isEmpty)
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(12, 4, 12, 8),
+                      child: Text(
+                        isLogged ? '暂无已绑定设备，可点「全部设备」连接' : '登录后自动同步我的设备',
+                        style: const TextStyle(
+                            fontSize: 12, color: Color(0xFF94A3B8)),
+                      ),
+                    )
+                  else
+                    for (final peer in peers.take(12))
+                      _buildSidebarPeerTile(
+                        peer,
+                        selected: _navMode == 'device' &&
+                            activePeer?.id == peer.id,
+                      ),
+                  _buildSidebarNavTile(
+                    icon: Icons.grid_view_rounded,
+                    iconBg: const Color(0xFFE0ECFF),
+                    iconColor: const Color(0xFF2563EB),
+                    label: '全部设备 (${peers.length})',
+                    selected: _navMode == 'all',
+                    onTap: () => setState(() => _navMode = 'all'),
+                  ),
+                ],
+                const SizedBox(height: 10),
+                _sectionHeader(
+                  icon: Icons.support_agent_rounded,
+                  title: '远程协助',
+                  expanded: _assistExpanded,
+                  onTap: () =>
+                      setState(() => _assistExpanded = !_assistExpanded),
+                ),
+                if (_assistExpanded) ...[
+                  _buildSidebarNavTile(
+                    icon: Icons.cast_connected_rounded,
+                    iconBg: const Color(0xFFE0ECFF),
+                    iconColor: const Color(0xFF2563EB),
+                    label: '开始协助 / 连接 ID',
+                    selected: _navMode == 'assist' ||
+                        (_navMode == 'device' && activePeer == null),
+                    onTap: () => setState(() => _navMode = 'assist'),
+                  ),
+                ],
+              ],
+            ),
+          ),
+          // Bottom utility strip
+          Container(
+            padding: const EdgeInsets.fromLTRB(10, 8, 10, 10),
+            decoration: const BoxDecoration(
+              border: Border(top: BorderSide(color: Color(0xFFE5EAF2))),
+            ),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                if (Platform.isWindows)
+                  Row(
+                    children: [
+                      Expanded(
+                        child: TextButton.icon(
+                          style: TextButton.styleFrom(
+                            foregroundColor: const Color(0xFF475569),
+                            padding: const EdgeInsets.symmetric(
+                                horizontal: 8, vertical: 6),
+                            alignment: Alignment.centerLeft,
+                          ),
+                          icon: const Icon(Icons.system_update_alt, size: 15),
+                          label: const Text('检查更新',
+                              style: TextStyle(fontSize: 12)),
+                          onPressed: () =>
+                              checkChuanyueUpdate(context, silent: false),
+                        ),
+                      ),
+                      Expanded(
+                        child: TextButton.icon(
+                          style: TextButton.styleFrom(
+                            foregroundColor: const Color(0xFF475569),
+                            padding: const EdgeInsets.symmetric(
+                                horizontal: 8, vertical: 6),
+                            alignment: Alignment.centerLeft,
+                          ),
+                          icon: const Icon(Icons.folder_open_rounded, size: 15),
+                          label: const Text('打开桌面',
+                              style: TextStyle(fontSize: 12)),
+                          onPressed: () {
+                            final home = Platform.environment['USERPROFILE'];
+                            if (home != null && home.isNotEmpty) {
+                              Process.start('explorer.exe', ['$home\\Desktop']);
+                            }
+                          },
+                        ),
+                      ),
+                    ],
+                  ),
+                SizedBox(
+                  width: double.infinity,
+                  child: InkWell(
+                    borderRadius: BorderRadius.circular(8),
+                    onTap: DesktopTabPage.onAddSetting,
+                    child: const Padding(
+                      padding:
+                          EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                      child: Row(
+                        children: [
+                          Icon(Icons.settings_outlined,
+                              size: 18, color: Color(0xFF475569)),
+                          SizedBox(width: 8),
+                          Text('设置',
+                              style: TextStyle(
+                                  fontSize: 13.5,
+                                  color: Color(0xFF334155),
+                                  fontWeight: FontWeight.w500)),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _sectionHeader({
+    required IconData icon,
+    required String title,
+    required bool expanded,
+    required VoidCallback onTap,
+  }) {
+    return InkWell(
+      onTap: onTap,
+      borderRadius: BorderRadius.circular(8),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 8),
+        child: Row(
+          children: [
+            Icon(icon, size: 16, color: const Color(0xFF64748B)),
+            const SizedBox(width: 7),
+            Expanded(
+              child: Text(
+                title,
+                style: const TextStyle(
+                  fontSize: 13,
+                  fontWeight: FontWeight.w600,
+                  color: Color(0xFF475569),
+                ),
+              ),
+            ),
+            Icon(
+              expanded ? Icons.keyboard_arrow_up : Icons.keyboard_arrow_down,
+              size: 17,
+              color: const Color(0xFF94A3B8),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildSidebarPeerTile(Peer peer, {required bool selected}) {
+    return GestureDetector(
+      onSecondaryTapDown: (details) async {
+        final pos = details.globalPosition;
+        final action = await showMenu<String>(
+          context: context,
+          position: RelativeRect.fromLTRB(pos.dx, pos.dy, pos.dx, pos.dy),
+          items: const [
+            PopupMenuItem(value: 'connect', child: Text('进入桌面')),
+            PopupMenuItem(value: 'rename', child: Text('修改备注名称')),
+            PopupMenuItem(value: 'copy', child: Text('复制设备 ID')),
+          ],
+        );
+        if (!mounted || action == null) return;
+        if (action == 'connect') {
+          connect(context, peer.id);
+        } else if (action == 'rename') {
+          await _showRenamePeerDialog(context, peer);
+        } else if (action == 'copy') {
+          Clipboard.setData(ClipboardData(text: peer.id));
+          showToast('已复制设备 ID：${peer.id}');
+        }
+      },
+      child: InkWell(
+        onTap: () => setState(() {
+          _selectedPeerId = peer.id;
+          _navMode = 'device';
+        }),
+        borderRadius: BorderRadius.circular(8),
+        child: Container(
+          margin: const EdgeInsets.symmetric(vertical: 2),
+          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 8),
+          decoration: BoxDecoration(
+            color: selected ? const Color(0xFFE6ECF7) : Colors.transparent,
+            borderRadius: BorderRadius.circular(8),
+          ),
+          child: Row(
+            children: [
+              Container(
+                width: 3,
+                height: 18,
+                decoration: BoxDecoration(
+                  color: selected ? const Color(0xFF2563EB) : Colors.transparent,
+                  borderRadius: BorderRadius.circular(2),
+                ),
+              ),
+              const SizedBox(width: 6),
+              Container(
+                width: 8,
+                height: 8,
+                decoration: BoxDecoration(
+                  color: peer.online
+                      ? const Color(0xFF10B981)
+                      : const Color(0xFFCBD5E1),
+                  shape: BoxShape.circle,
+                ),
+              ),
+              const SizedBox(width: 8),
+              Container(
+                width: 24,
+                height: 24,
+                decoration: BoxDecoration(
+                  color: peer.online
+                      ? const Color(0xFF2563EB)
+                      : const Color(0xFF94A3B8),
+                  borderRadius: BorderRadius.circular(6),
+                ),
+                child: Icon(_platformIcon(peer), size: 15, color: Colors.white),
+              ),
+              const SizedBox(width: 9),
+              Expanded(
+                child: Text(
+                  _displayPeerName(peer),
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 13.5,
+                    fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
+                    color: peer.online
+                        ? const Color(0xFF0F172A)
+                        : const Color(0xFF64748B),
+                  ),
+                ),
+              ),
+              if (selected)
+                Tooltip(
+                  message: '修改备注',
+                  child: InkWell(
+                    onTap: () => _showRenamePeerDialog(context, peer),
+                    borderRadius: BorderRadius.circular(4),
+                    child: const Padding(
+                      padding: EdgeInsets.all(2),
+                      child: Icon(Icons.edit_outlined,
+                          size: 14, color: Color(0xFF64748B)),
+                    ),
+                  ),
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildSidebarNavTile({
+    required IconData icon,
+    required Color iconBg,
+    required Color iconColor,
+    required String label,
+    required bool selected,
+    required VoidCallback onTap,
+  }) {
+    return InkWell(
+      onTap: onTap,
+      borderRadius: BorderRadius.circular(8),
+      child: Container(
+        margin: const EdgeInsets.symmetric(vertical: 2),
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+        decoration: BoxDecoration(
+          color: selected ? const Color(0xFFE6ECF7) : Colors.transparent,
+          borderRadius: BorderRadius.circular(8),
+        ),
+        child: Row(
+          children: [
+            Container(
+              width: 24,
+              height: 24,
+              decoration: BoxDecoration(
+                color: iconBg,
+                borderRadius: BorderRadius.circular(6),
+              ),
+              child: Icon(icon, size: 15, color: iconColor),
+            ),
+            const SizedBox(width: 10),
+            Expanded(
+              child: Text(
+                label,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontSize: 13.5,
+                  fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
+                  color: const Color(0xFF1E293B),
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildPeerHeroStage(
+      BuildContext context, Peer peer, bool isOutgoingOnly) {
+    final name = _displayPeerName(peer);
+    return SingleChildScrollView(
+      padding: const EdgeInsets.fromLTRB(32, 26, 32, 24),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          // Header: status pill + big device title + ID
+          Row(
+            children: [
+              Container(
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                decoration: BoxDecoration(
+                  color: peer.online
+                      ? const Color(0xFF0F172A)
+                      : const Color(0xFFF1F5F9),
+                  borderRadius: BorderRadius.circular(999),
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Container(
+                      width: 7,
+                      height: 7,
+                      decoration: BoxDecoration(
+                        color: peer.online
+                            ? const Color(0xFF22C55E)
+                            : const Color(0xFF94A3B8),
+                        shape: BoxShape.circle,
+                      ),
+                    ),
+                    const SizedBox(width: 6),
+                    Text(
+                      peer.online ? '在线' : '离线',
+                      style: TextStyle(
+                        fontSize: 12,
+                        fontWeight: FontWeight.w600,
+                        color: peer.online
+                            ? Colors.white
+                            : const Color(0xFF64748B),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Row(
+                  children: [
+                    Flexible(
+                      child: InkWell(
+                        onTap: () => _showRenamePeerDialog(context, peer),
+                        borderRadius: BorderRadius.circular(6),
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(
+                              horizontal: 4, vertical: 2),
+                          child: Text(
+                            name,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                              fontSize: 22,
+                              fontWeight: FontWeight.w700,
+                              color: Color(0xFF0F172A),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 4),
+                    Tooltip(
+                      message: '修改备注名称',
+                      child: InkWell(
+                        onTap: () => _showRenamePeerDialog(context, peer),
+                        borderRadius: BorderRadius.circular(6),
+                        child: const Padding(
+                          padding: EdgeInsets.all(6),
+                          child: Icon(Icons.edit_outlined,
+                              size: 18, color: Color(0xFF64748B)),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              Container(
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                decoration: BoxDecoration(
+                  color: const Color(0xFFF8FAFC),
+                  borderRadius: BorderRadius.circular(8),
+                  border: Border.all(color: const Color(0xFFE2E8F0)),
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(
+                      'ID: ${peer.id}',
+                      style: const TextStyle(
+                          fontSize: 12.5,
+                          color: Color(0xFF475569),
+                          fontWeight: FontWeight.w500),
+                    ),
+                    const SizedBox(width: 6),
+                    InkWell(
+                      onTap: () {
+                        Clipboard.setData(ClipboardData(text: peer.id));
+                        showToast('已复制设备 ID：${peer.id}');
+                      },
+                      child: const Icon(Icons.copy_rounded,
+                          size: 14, color: Color(0xFF64748B)),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 18),
+          // Hero Card + integrated bottom action bar (matching UU 远程 screenshot 1)
+          Container(
+            decoration: BoxDecoration(
+              color: Colors.white,
+              borderRadius: BorderRadius.circular(14),
+              border: Border.all(color: const Color(0xFFE2E8F0)),
+              boxShadow: const [
+                BoxShadow(
+                  color: Color(0x0D0F172A),
+                  blurRadius: 18,
+                  offset: Offset(0, 6),
+                ),
+              ],
+            ),
+            clipBehavior: Clip.antiAlias,
+            child: Column(
+              children: [
+                Material(
+                  color: Colors.transparent,
+                  child: InkWell(
+                    onTap: () => connect(context, peer.id),
+                    child: Container(
+                      height: 240,
+                      width: double.infinity,
+                      decoration: const BoxDecoration(
+                        gradient: LinearGradient(
+                          begin: Alignment.topLeft,
+                          end: Alignment.bottomRight,
+                          colors: [
+                            Color(0xFF7DD3FC),
+                            Color(0xFF2563EB),
+                            Color(0xFF1D4ED8),
+                            Color(0xFF0F172A),
+                          ],
+                          stops: [0.0, 0.38, 0.72, 1.0],
+                        ),
+                      ),
+                      child: Stack(
+                        children: [
+                          Positioned(
+                            right: -40,
+                            top: -50,
+                            child: Container(
+                              width: 240,
+                              height: 240,
+                              decoration: BoxDecoration(
+                                shape: BoxShape.circle,
+                                gradient: RadialGradient(
+                                  colors: [
+                                    const Color(0xFF60A5FA).withOpacity(0.55),
+                                    Colors.transparent,
+                                  ],
+                                ),
+                              ),
+                            ),
+                          ),
+                          Positioned(
+                            left: -30,
+                            bottom: -60,
+                            child: Container(
+                              width: 220,
+                              height: 220,
+                              decoration: BoxDecoration(
+                                shape: BoxShape.circle,
+                                gradient: RadialGradient(
+                                  colors: [
+                                    const Color(0xFF38BDF8).withOpacity(0.45),
+                                    Colors.transparent,
+                                  ],
+                                ),
+                              ),
+                            ),
+                          ),
+                          Center(
+                            child: Container(
+                              padding: const EdgeInsets.symmetric(
+                                  horizontal: 26, vertical: 12),
+                              decoration: BoxDecoration(
+                                color: Colors.black.withOpacity(0.28),
+                                borderRadius: BorderRadius.circular(999),
+                                border: Border.all(
+                                    color: Colors.white.withOpacity(0.35)),
+                              ),
+                              child: const Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Text(
+                                    '进入桌面',
+                                    style: TextStyle(
+                                      color: Colors.white,
+                                      fontSize: 17,
+                                      fontWeight: FontWeight.w600,
+                                      letterSpacing: 0.5,
+                                    ),
+                                  ),
+                                  SizedBox(width: 8),
+                                  Icon(Icons.arrow_forward_rounded,
+                                      color: Colors.white, size: 20),
+                                ],
+                              ),
+                            ),
+                          ),
+                          Positioned(
+                            left: 16,
+                            bottom: 12,
+                            child: Container(
+                              padding: const EdgeInsets.symmetric(
+                                  horizontal: 10, vertical: 4),
+                              decoration: BoxDecoration(
+                                color: Colors.black.withOpacity(0.28),
+                                borderRadius: BorderRadius.circular(6),
+                              ),
+                              child: const Text(
+                                '支持直接拖拽文件到远程桌面',
+                                style: TextStyle(
+                                    color: Colors.white70, fontSize: 11.5),
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+                // Attached action toolbar
+                Container(
+                  height: 52,
+                  color: Colors.white,
+                  child: Row(
+                    children: [
+                      Expanded(
+                        child: _heroBarButton(
+                          icon: Icons.folder_copy_outlined,
+                          label: '文件传输',
+                          onTap: () =>
+                              connect(context, peer.id, isFileTransfer: true),
+                        ),
+                      ),
+                      Container(
+                          width: 1, height: 22, color: const Color(0xFFE5EAF2)),
+                      Expanded(
+                        child: _heroBarButton(
+                          icon: Icons.terminal_rounded,
+                          label: '终端',
+                          onTap: () =>
+                              connect(context, peer.id, isTerminal: true),
+                        ),
+                      ),
+                      Container(
+                          width: 1, height: 22, color: const Color(0xFFE5EAF2)),
+                      Expanded(
+                        child: _heroBarButton(
+                          icon: Icons.apps_rounded,
+                          label: '全部设备',
+                          onTap: () => setState(() => _navMode = 'all'),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+          ),
+          if (!isOutgoingOnly) ...[
+            const SizedBox(height: 22),
+            const Text(
+              '本机受控信息',
+              style: TextStyle(
+                fontSize: 14,
+                fontWeight: FontWeight.w600,
+                color: Color(0xFF475569),
+              ),
+            ),
+            const SizedBox(height: 10),
+            _buildLocalDeviceCard(context),
+          ],
+        ],
+      ),
+    );
+  }
+
+  Widget _heroBarButton({
+    required IconData icon,
+    required String label,
+    required VoidCallback onTap,
+  }) {
+    return InkWell(
+      onTap: onTap,
+      child: SizedBox.expand(
+        child: Row(
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            Icon(icon, size: 17, color: const Color(0xFF334155)),
+            const SizedBox(width: 6),
+            Text(
+              label,
+              style: const TextStyle(
+                fontSize: 13,
+                fontWeight: FontWeight.w500,
+                color: Color(0xFF1E293B),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildLocalDeviceCard(BuildContext context) {
+    return Consumer<ServerModel>(
+      builder: (context, model, _) {
+        final showOneTime = model.approveMode != 'click' &&
+            model.verificationMethod != kUsePermanentPassword;
+        final idText = model.serverId.text.trim();
+        final pwdText =
+            showOneTime ? model.serverPasswd.text.trim() : '已启用固定密码验证';
+        return Container(
+          padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 16),
+          decoration: BoxDecoration(
+            color: const Color(0xFFF8FAFC),
+            borderRadius: BorderRadius.circular(12),
+            border: Border.all(color: const Color(0xFFE2E8F0)),
+          ),
+          child: Row(
+            children: [
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const Text('本机识别码 (ID)',
+                        style:
+                            TextStyle(fontSize: 12, color: Color(0xFF64748B))),
+                    const SizedBox(height: 4),
+                    Row(
+                      children: [
+                        SelectableText(
+                          idText.isNotEmpty ? idText : '--',
+                          style: const TextStyle(
+                            fontSize: 20,
+                            fontWeight: FontWeight.w700,
+                            color: Color(0xFF0F172A),
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        IconButton(
+                          padding: EdgeInsets.zero,
+                          constraints: const BoxConstraints(),
+                          icon: const Icon(Icons.copy_rounded,
+                              size: 16, color: Color(0xFF64748B)),
+                          tooltip: '复制本机 ID',
+                          onPressed: () {
+                            if (idText.isNotEmpty) {
+                              Clipboard.setData(ClipboardData(text: idText));
+                              showToast('已复制本机 ID：$idText');
+                            }
+                          },
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+              Container(width: 1, height: 40, color: const Color(0xFFE2E8F0)),
+              const SizedBox(width: 20),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const Text('临时访问密码',
+                        style:
+                            TextStyle(fontSize: 12, color: Color(0xFF64748B))),
+                    const SizedBox(height: 4),
+                    Row(
+                      children: [
+                        Expanded(
+                          child: SelectableText(
+                            pwdText.isNotEmpty ? pwdText : '******',
+                            style: const TextStyle(
+                              fontSize: 16,
+                              fontWeight: FontWeight.w600,
+                              color: Color(0xFF1E293B),
+                            ),
+                          ),
+                        ),
+                        if (showOneTime)
+                          IconButton(
+                            padding: EdgeInsets.zero,
+                            constraints: const BoxConstraints(),
+                            icon: const Icon(Icons.refresh_rounded,
+                                size: 17, color: Color(0xFF64748B)),
+                            tooltip: '刷新临时密码',
+                            onPressed: () =>
+                                bind.mainUpdateTemporaryPassword(),
+                          ),
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        );
+      },
+    );
+  }
+
+  Widget _buildAssistStage(
+      BuildContext context, String uname, bool isOutgoingOnly) {
+    return SingleChildScrollView(
+      padding: const EdgeInsets.fromLTRB(32, 28, 32, 24),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const Text(
+            '远程连接与协助',
+            style: TextStyle(
+              fontSize: 22,
+              fontWeight: FontWeight.w700,
+              color: Color(0xFF0F172A),
+            ),
+          ),
+          const SizedBox(height: 6),
+          const Text(
+            '输入对方设备识别码直接连接（自动优先 P2P 直连，云端智能保底）',
+            style: TextStyle(fontSize: 13, color: Color(0xFF64748B)),
+          ),
+          const SizedBox(height: 20),
+          Container(
+            padding: const EdgeInsets.all(20),
+            decoration: BoxDecoration(
+              color: Colors.white,
+              borderRadius: BorderRadius.circular(14),
+              border: Border.all(color: const Color(0xFFE2E8F0)),
+              boxShadow: const [
+                BoxShadow(
+                  color: Color(0x0A0F172A),
+                  blurRadius: 14,
+                  offset: Offset(0, 4),
+                ),
+              ],
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    Expanded(
+                      child: TextField(
+                        controller: _assistIdController,
+                        decoration: InputDecoration(
+                          hintText: '输入远程设备 ID（例如 160 220 497）',
+                          filled: true,
+                          fillColor: const Color(0xFFF8FAFC),
+                          border: OutlineInputBorder(
+                            borderRadius: BorderRadius.circular(10),
+                            borderSide:
+                                const BorderSide(color: Color(0xFFE2E8F0)),
+                          ),
+                          enabledBorder: OutlineInputBorder(
+                            borderRadius: BorderRadius.circular(10),
+                            borderSide:
+                                const BorderSide(color: Color(0xFFE2E8F0)),
+                          ),
+                        ),
+                        onSubmitted: (val) {
+                          final clean = val.replaceAll(' ', '').trim();
+                          if (clean.isNotEmpty) connect(context, clean);
+                        },
+                      ),
+                    ),
+                    const SizedBox(width: 12),
+                    ElevatedButton.icon(
+                      style: ElevatedButton.styleFrom(
+                        backgroundColor: const Color(0xFF2563EB),
+                        foregroundColor: Colors.white,
+                        elevation: 0,
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 22, vertical: 15),
+                        shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(10)),
+                      ),
+                      icon: const Icon(Icons.arrow_forward_rounded, size: 18),
+                      label:
+                          const Text('连接桌面', style: TextStyle(fontSize: 14)),
+                      onPressed: () {
+                        final clean = _assistIdController.text
+                            .replaceAll(' ', '')
+                            .trim();
+                        if (clean.isEmpty) {
+                          showToast('请先输入远程设备 ID');
+                          return;
+                        }
+                        connect(context, clean);
+                      },
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 14),
+                Wrap(
+                  spacing: 10,
+                  runSpacing: 8,
+                  children: [
+                    OutlinedButton.icon(
+                      icon: const Icon(Icons.grid_view_rounded, size: 16),
+                      label: const Text('查看全部设备列表'),
+                      onPressed: () => setState(() => _navMode = 'all'),
+                    ),
+                    if (uname.isEmpty)
+                      OutlinedButton.icon(
+                        icon: const Icon(Icons.login_rounded, size: 16),
+                        label: const Text('登录川岳账号'),
+                        onPressed: () => loginDialog(),
+                      ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+          if (!isOutgoingOnly) ...[
+            const SizedBox(height: 22),
+            const Text(
+              '本机受控信息',
+              style: TextStyle(
+                fontSize: 14,
+                fontWeight: FontWeight.w600,
+                color: Color(0xFF475569),
+              ),
+            ),
+            const SizedBox(height: 10),
+            _buildLocalDeviceCard(context),
+          ],
+        ],
+      ),
+    );
+  }
+}
+"""
+    ws_path = src / "flutter/lib/desktop/widgets/chuanyue_desktop_workspace.dart"
+    ws_path.parent.mkdir(parents=True, exist_ok=True)
+    if not ws_path.exists() or ws_path.read_text(encoding="utf-8") != desktop_ws:
+        ws_path.write_text(desktop_ws, encoding="utf-8")
+        changed.append("flutter/lib/desktop/widgets/chuanyue_desktop_workspace.dart")
+
+    # 3) 将 UU 风格桌面工作台接入 desktop_home_page.dart（并保留 6 秒后静默检查更新）
+    edit("flutter/lib/desktop/pages/desktop_home_page.dart", [
+        ("import 'package:flutter_hbb/common/widgets/custom_password.dart';",
+         "import 'package:flutter_hbb/common/widgets/custom_password.dart';\nimport 'package:flutter_hbb/common/widgets/chuanyue_updater.dart';\nimport 'package:flutter_hbb/desktop/widgets/chuanyue_desktop_workspace.dart';"),
+        ("""  Widget build(BuildContext context) {
+    super.build(context);
+    final isIncomingOnly = bind.isIncomingOnly();
+    return _buildBlock(
+        child: Row(""",
+         """  Widget build(BuildContext context) {
+    super.build(context);
+    final isIncomingOnly = bind.isIncomingOnly();
+    if (!isIncomingOnly) {
+      return _buildBlock(child: const ChuanyueDesktopWorkspace());
+    }
+    return _buildBlock(
+        child: Row("""),
+        ("""    rustDeskWinManager.registerActiveWindowListener(onActiveWindowChanged);""",
+         """    rustDeskWinManager.registerActiveWindowListener(onActiveWindowChanged);
+    Future.delayed(const Duration(seconds: 6), () {
+      if (mounted) checkChuanyueUpdate(context, silent: true);
+    });"""),
+    ], src)
+
+    # 4) 手机端首页重构：UU 现代设备卡片首页 + 白底极简顶栏 + 纯控制端精简底部栏
+    mobile_home = r"""import 'dart:async';
+
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_hbb/common.dart';
+import 'package:flutter_hbb/common/widgets/autocomplete.dart';
+import 'package:flutter_hbb/common/widgets/login.dart';
+import 'package:flutter_hbb/mobile/pages/home_page.dart';
+import 'package:flutter_hbb/models/ab_model.dart';
+import 'package:flutter_hbb/models/model.dart';
+import 'package:flutter_hbb/models/peer_model.dart';
+import 'package:flutter_hbb/models/platform_model.dart';
+import 'package:get/get.dart';
+
+class ChuanyueMobileHomeTab extends StatefulWidget implements PageShape {
+  const ChuanyueMobileHomeTab({Key? key}) : super(key: key);
+
+  @override
+  final String title = '设备';
+
+  @override
+  final Widget icon = const Icon(Icons.devices_rounded);
+
+  @override
+  final List<Widget> appBarActions = const [];
+
+  @override
+  State<ChuanyueMobileHomeTab> createState() => _ChuanyueMobileHomeTabState();
+}
+
+class _ChuanyueMobileHomeTabState extends State<ChuanyueMobileHomeTab> {
+  final AllPeersLoader _peersLoader = AllPeersLoader();
+  final TextEditingController _idCtrl = TextEditingController();
+  final Map<String, String> _aliasOverrides = {};
+  Timer? _onlinePollTimer;
+
+  @override
+  void initState() {
+    super.initState();
+    _peersLoader.init(setState);
+    _peersLoader.getAllPeers();
+    _onlinePollTimer = Timer.periodic(const Duration(seconds: 8), (_) {
+      if (!mounted) return;
+      final ids = _collectPeers()
+          .map((e) => e.id)
+          .where((id) => id.isNotEmpty)
+          .take(30)
+          .toList();
+      if (ids.isNotEmpty) {
+        bind.queryOnlines(ids: ids);
+      }
+    });
+  }
+
+  @override
+  void dispose() {
+    _onlinePollTimer?.cancel();
+    _peersLoader.clear();
+    _idCtrl.dispose();
+    super.dispose();
+  }
+
+  List<Peer> _collectPeers() {
+    final map = <String, Peer>{};
+    void addAll(Iterable<Peer> items) {
+      for (final p in items) {
+        if (p.id.isEmpty) continue;
+        final cur = map[p.id];
+        if (cur == null) {
+          map[p.id] = Peer.copy(p);
+        } else {
+          final merged = Peer.copy(p.online && !cur.online ? p : cur);
+          merged.online = cur.online || p.online;
+          if (cur.alias.trim().isNotEmpty) {
+            merged.alias = cur.alias;
+          } else if (p.alias.trim().isNotEmpty) {
+            merged.alias = p.alias;
+          }
+          map[p.id] = merged;
+        }
+      }
+    }
+
+    addAll(gFFI.abModel.allPeers());
+    addAll(_peersLoader.peers);
+    final list = map.values.toList();
+    list.sort((a, b) {
+      if (a.online != b.online) return a.online ? -1 : 1;
+      return _displayPeerName(a).compareTo(_displayPeerName(b));
+    });
+    return list;
+  }
+
+  String _displayPeerName(Peer p) {
+    if (_aliasOverrides.containsKey(p.id)) {
+      final ov = (_aliasOverrides[p.id] ?? '').trim();
+      if (ov.isNotEmpty) return ov;
+      if (p.hostname.trim().isNotEmpty) return p.hostname.trim();
+      if (p.username.trim().isNotEmpty) return p.username.trim();
+      return p.id;
+    }
+    if (p.alias.trim().isNotEmpty) return p.alias.trim();
+    if (p.hostname.trim().isNotEmpty) return p.hostname.trim();
+    if (p.username.trim().isNotEmpty) return p.username.trim();
+    return p.id;
+  }
+
+  IconData _platformIcon(Peer p) {
+    final plat = p.platform.toLowerCase();
+    if (plat.contains('android') || plat.contains('ios')) {
+      return Icons.smartphone_rounded;
+    }
+    if (plat.contains('mac')) return Icons.laptop_mac_rounded;
+    if (plat.contains('linux')) return Icons.dns_rounded;
+    return Icons.desktop_windows_rounded;
+  }
+
+  void _quickConnect() {
+    final id = _idCtrl.text.replaceAll(RegExp(r'\s+'), '');
+    if (id.isEmpty) {
+      showToast('请输入远程设备 ID');
+      return;
+    }
+    FocusScope.of(context).unfocus();
+    connect(context, id);
+  }
+
+  Future<void> _refreshAll() async {
+    try {
+      await gFFI.abModel.pullAb(force: ForcePullAb.listAndCurrent, quiet: false);
+    } catch (_) {}
+    _peersLoader.getAllPeers();
+    final ids = _collectPeers().map((e) => e.id).where((e) => e.isNotEmpty).take(30).toList();
+    if (ids.isNotEmpty) {
+      bind.queryOnlines(ids: ids);
+    }
+  }
+
+  Future<void> _showRenamePeerDialog(BuildContext context, Peer peer) async {
+    var oldName = '';
+    if (_aliasOverrides.containsKey(peer.id)) {
+      oldName = (_aliasOverrides[peer.id] ?? '').trim();
+    } else if (peer.alias.trim().isNotEmpty) {
+      oldName = peer.alias.trim();
+    } else {
+      try {
+        oldName = (await bind.mainGetPeerOption(id: peer.id, key: 'alias')).trim();
+      } catch (_) {}
+    }
+    if (!mounted) return;
+    final ctrl = TextEditingController(text: oldName);
+    ctrl.selection = TextSelection(baseOffset: 0, extentOffset: oldName.length);
+
+    final confirmed = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('修改设备备注'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              '设备 ID：${peer.id}',
+              style: const TextStyle(fontSize: 12.5, color: Color(0xFF64748B)),
+            ),
+            const SizedBox(height: 10),
+            TextField(
+              controller: ctrl,
+              autofocus: true,
+              decoration: const InputDecoration(
+                hintText: '输入备注名称（留空恢复默认）',
+                border: OutlineInputBorder(),
+                isDense: true,
+              ),
+              onSubmitted: (v) => Navigator.of(ctx).pop(v.trim()),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(null),
+            child: const Text('取消'),
+          ),
+          ElevatedButton(
+            onPressed: () => Navigator.of(ctx).pop(ctrl.text.trim()),
+            child: const Text('保存'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed == null) return;
+    final newName = confirmed.trim();
+    if (mounted) {
+      setState(() => _aliasOverrides[peer.id] = newName);
+    }
+    try {
+      if (gFFI.abModel.idContainByCurrent(peer.id)) {
+        await gFFI.abModel.changeAlias(id: peer.id, alias: newName);
+      } else {
+        for (final ab in gFFI.abModel.addressbooks.values) {
+          if (ab.canWrite() && ab.peers.any((e) => e.id == peer.id)) {
+            await ab.changeAlias(id: peer.id, alias: newName);
+            ab.peers.refresh();
+          }
+        }
+      }
+    } catch (_) {}
+    try {
+      await bind.mainSetPeerAlias(id: peer.id, alias: newName);
+      await bind.mainLoadRecentPeers();
+      await bind.mainLoadFavPeers();
+    } catch (_) {}
+    _peersLoader.getAllPeers();
+    showToast(newName.isEmpty ? '已恢复默认设备名' : '已修改备注为：$newName');
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      color: const Color(0xFFF4F6FA),
+      child: Obx(() {
+        final _ = gFFI.abModel.currentAbPeers.toList();
+        final __ = gFFI.abModel.addressbooks.length;
+        final uname = gFFI.userModel.userName.value.trim();
+        final isLogged = uname.isNotEmpty;
+        final peers = _collectPeers();
+
+        return RefreshIndicator(
+          onRefresh: _refreshAll,
+          child: ListView(
+            padding: const EdgeInsets.fromLTRB(14, 12, 14, 24),
+            children: [
+              // 顶部紧凑快速连接卡片
+              Container(
+                padding: const EdgeInsets.fromLTRB(14, 12, 12, 12),
+                decoration: BoxDecoration(
+                  color: Colors.white,
+                  borderRadius: BorderRadius.circular(14),
+                  border: Border.all(color: const Color(0xFFE2E8F0)),
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const Text(
+                      '快速连接其他电脑',
+                      style: TextStyle(
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w600,
+                        color: Color(0xFF475569),
+                      ),
+                    ),
+                    const SizedBox(height: 8),
+                    Row(
+                      children: [
+                        Expanded(
+                          child: TextField(
+                            controller: _idCtrl,
+                            keyboardType: TextInputType.number,
+                            inputFormatters: [
+                              FilteringTextInputFormatter.allow(RegExp(r'[0-9\s]')),
+                            ],
+                            decoration: InputDecoration(
+                              hintText: '输入 9 位识别码 (ID)',
+                              hintStyle: const TextStyle(
+                                  fontSize: 13.5, color: Color(0xFF94A3B8)),
+                              filled: true,
+                              fillColor: const Color(0xFFF8FAFC),
+                              contentPadding: const EdgeInsets.symmetric(
+                                  horizontal: 12, vertical: 10),
+                              border: OutlineInputBorder(
+                                borderRadius: BorderRadius.circular(10),
+                                borderSide:
+                                    const BorderSide(color: Color(0xFFE2E8F0)),
+                              ),
+                              enabledBorder: OutlineInputBorder(
+                                borderRadius: BorderRadius.circular(10),
+                                borderSide:
+                                    const BorderSide(color: Color(0xFFE2E8F0)),
+                              ),
+                            ),
+                            onSubmitted: (_) => _quickConnect(),
+                          ),
+                        ),
+                        const SizedBox(width: 10),
+                        ElevatedButton(
+                          onPressed: _quickConnect,
+                          style: ElevatedButton.styleFrom(
+                            backgroundColor: const Color(0xFF2563EB),
+                            foregroundColor: Colors.white,
+                            padding: const EdgeInsets.symmetric(
+                                horizontal: 18, vertical: 13),
+                            shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(10),
+                            ),
+                            elevation: 0,
+                          ),
+                          child: const Text(
+                            '连接',
+                            style: TextStyle(
+                                fontSize: 14, fontWeight: FontWeight.w600),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+              if (!isLogged) ...[
+                const SizedBox(height: 12),
+                InkWell(
+                  onTap: () => loginDialog(),
+                  borderRadius: BorderRadius.circular(14),
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(
+                        horizontal: 14, vertical: 12),
+                    decoration: BoxDecoration(
+                      color: const Color(0xFFEFF6FF),
+                      borderRadius: BorderRadius.circular(14),
+                      border: Border.all(color: const Color(0xFFBFDBFE)),
+                    ),
+                    child: const Row(
+                      children: [
+                        Icon(Icons.account_circle_outlined,
+                            color: Color(0xFF2563EB), size: 22),
+                        SizedBox(width: 10),
+                        Expanded(
+                          child: Text(
+                            '登录川岳账号，同步公司所有设备与备注',
+                            style: TextStyle(
+                              fontSize: 13,
+                              fontWeight: FontWeight.w600,
+                              color: Color(0xFF1E40AF),
+                            ),
+                          ),
+                        ),
+                        Icon(Icons.chevron_right_rounded,
+                            color: Color(0xFF2563EB)),
+                      ],
+                    ),
+                  ),
+                ),
+              ],
+              const SizedBox(height: 16),
+              Row(
+                children: [
+                  Text(
+                    '我的设备 (${peers.length})',
+                    style: const TextStyle(
+                      fontSize: 14,
+                      fontWeight: FontWeight.w700,
+                      color: Color(0xFF0F172A),
+                    ),
+                  ),
+                  const Spacer(),
+                  InkWell(
+                    onTap: _refreshAll,
+                    borderRadius: BorderRadius.circular(8),
+                    child: const Padding(
+                      padding:
+                          EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(Icons.refresh_rounded,
+                              size: 15, color: Color(0xFF2563EB)),
+                          SizedBox(width: 4),
+                          Text(
+                            '刷新状态',
+                            style: TextStyle(
+                              fontSize: 12.5,
+                              color: Color(0xFF2563EB),
+                              fontWeight: FontWeight.w500,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 8),
+              if (peers.isEmpty)
+                Container(
+                  padding: const EdgeInsets.symmetric(vertical: 38),
+                  alignment: Alignment.center,
+                  decoration: BoxDecoration(
+                    color: Colors.white,
+                    borderRadius: BorderRadius.circular(14),
+                    border: Border.all(color: const Color(0xFFE2E8F0)),
+                  ),
+                  child: const Text(
+                    '暂无设备记录，请登录账号或在上方输入设备 ID',
+                    style: TextStyle(fontSize: 13, color: Color(0xFF64748B)),
+                  ),
+                )
+              else
+                ...peers.map((peer) => _buildPeerCard(context, peer)),
+            ],
+          ),
+        );
+      }),
+    );
+  }
+
+  Widget _buildPeerCard(BuildContext context, Peer peer) {
+    final name = _displayPeerName(peer);
+    final subParts = <String>['ID: ${peer.id}'];
+    if (peer.hostname.trim().isNotEmpty && peer.hostname.trim() != name) {
+      subParts.add(peer.hostname.trim());
+    }
+    return Container(
+      margin: const EdgeInsets.only(bottom: 10),
+      padding: const EdgeInsets.fromLTRB(14, 12, 14, 12),
+      decoration: BoxDecoration(
+        color: Colors.white,
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(
+          color: peer.online
+              ? const Color(0xFFCBD5E1)
+              : const Color(0xFFE2E8F0),
+        ),
+        boxShadow: const [
+          BoxShadow(
+            color: Color(0x080F172A),
+            blurRadius: 10,
+            offset: Offset(0, 3),
+          ),
+        ],
+      ),
+      child: Column(
+        children: [
+          Row(
+            children: [
+              Container(
+                width: 40,
+                height: 40,
+                decoration: BoxDecoration(
+                  color: peer.online
+                      ? const Color(0xFFEFF6FF)
+                      : const Color(0xFFF1F5F9),
+                  borderRadius: BorderRadius.circular(11),
+                ),
+                child: Icon(
+                  _platformIcon(peer),
+                  size: 22,
+                  color: peer.online
+                      ? const Color(0xFF2563EB)
+                      : const Color(0xFF94A3B8),
+                ),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      children: [
+                        Container(
+                          width: 7,
+                          height: 7,
+                          decoration: BoxDecoration(
+                            color: peer.online
+                                ? const Color(0xFF10B981)
+                                : const Color(0xFFCBD5E1),
+                            shape: BoxShape.circle,
+                          ),
+                        ),
+                        const SizedBox(width: 6),
+                        Expanded(
+                          child: Text(
+                            name,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 15.5,
+                              fontWeight: FontWeight.w700,
+                              color: peer.online
+                                  ? const Color(0xFF0F172A)
+                                  : const Color(0xFF64748B),
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 3),
+                    Text(
+                      subParts.join(' · '),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        fontSize: 12,
+                        color: Color(0xFF64748B),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              IconButton(
+                icon: const Icon(Icons.edit_outlined,
+                    size: 19, color: Color(0xFF64748B)),
+                tooltip: '修改备注',
+                onPressed: () => _showRenamePeerDialog(context, peer),
+              ),
+            ],
+          ),
+          const SizedBox(height: 10),
+          Row(
+            children: [
+              Expanded(
+                flex: 2,
+                child: ElevatedButton.icon(
+                  onPressed: () => connect(context, peer.id),
+                  icon: const Icon(Icons.desktop_windows_rounded, size: 16),
+                  label: const Text('进入桌面',
+                      style: TextStyle(
+                          fontSize: 13.5, fontWeight: FontWeight.w600)),
+                  style: ElevatedButton.styleFrom(
+                    backgroundColor: peer.online
+                        ? const Color(0xFF2563EB)
+                        : const Color(0xFF64748B),
+                    foregroundColor: Colors.white,
+                    padding: const EdgeInsets.symmetric(vertical: 9),
+                    elevation: 0,
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(10),
+                    ),
+                  ),
+                ),
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: OutlinedButton.icon(
+                  onPressed: () =>
+                      connect(context, peer.id, isFileTransfer: true),
+                  icon: const Icon(Icons.folder_outlined, size: 16),
+                  label: const Text('传文件', style: TextStyle(fontSize: 13)),
+                  style: OutlinedButton.styleFrom(
+                    foregroundColor: const Color(0xFF334155),
+                    side: const BorderSide(color: Color(0xFFE2E8F0)),
+                    padding: const EdgeInsets.symmetric(vertical: 9),
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(10),
+                    ),
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+}
+"""
+    mob_home_path = src / "flutter/lib/mobile/widgets/chuanyue_mobile_home.dart"
+    mob_home_path.parent.mkdir(parents=True, exist_ok=True)
+    if not mob_home_path.exists() or mob_home_path.read_text(encoding="utf-8") != mobile_home:
+        mob_home_path.write_text(mobile_home, encoding="utf-8")
+        changed.append("flutter/lib/mobile/widgets/chuanyue_mobile_home.dart")
+
+    home_edits = [
+        ("import '../../common.dart';",
+         "import '../../common.dart';\nimport '../../common/widgets/login.dart';\nimport '../../common/widgets/chuanyue_updater.dart';\nimport '../widgets/chuanyue_mobile_home.dart';"),
+        ("""    if (!bind.isIncomingOnly()) {
+      _pages.add(ConnectionPage(
+        appBarActions: [],
+      ));
+    }""",
+         """    if (!bind.isIncomingOnly()) {
+      _pages.add(const ChuanyueMobileHomeTab());
+    }"""),
+        ("""  @override
+  void initState() {
+    super.initState();
+    initPages();
+  }""",
+         """  @override
+  void initState() {
+    super.initState();
+    initPages();
+    Future.delayed(const Duration(seconds: 6), () {
+      if (mounted) checkChuanyueUpdate(context, silent: true);
+    });
+  }"""),
+        ("""          appBar: AppBar(
+            centerTitle: true,
+            title: appTitle(),
+            actions: _pages.elementAt(_selectedIndex).appBarActions,
+          ),""",
+         """          appBar: AppBar(
+            backgroundColor: Colors.white,
+            foregroundColor: const Color(0xFF0F172A),
+            elevation: 0,
+            scrolledUnderElevation: 0,
+            centerTitle: false,
+            title: Row(
+              children: [
+                Flexible(child: appTitle()),
+                const SizedBox(width: 6),
+                Container(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                  decoration: BoxDecoration(
+                    color: const Color(0xFFE0ECFF),
+                    borderRadius: BorderRadius.circular(6),
+                  ),
+                  child: const Text(
+                    kChuanyueVersionLabel,
+                    style: TextStyle(
+                      fontSize: 10,
+                      color: Color(0xFF2563EB),
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+            actions: [
+              ..._pages.elementAt(_selectedIndex).appBarActions,
+              Obx(() {
+                final uname = gFFI.userModel.userName.value.trim();
+                final logged = uname.isNotEmpty;
+                return Padding(
+                  padding: const EdgeInsets.only(right: 10),
+                  child: Center(
+                    child: InkWell(
+                      onTap: () => loginDialog(),
+                      borderRadius: BorderRadius.circular(999),
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 12, vertical: 6),
+                        decoration: BoxDecoration(
+                          color: logged
+                              ? const Color(0xFFF1F5F9)
+                              : const Color(0xFF2563EB),
+                          borderRadius: BorderRadius.circular(999),
+                        ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            if (logged)
+                              Container(
+                                width: 7,
+                                height: 7,
+                                margin: const EdgeInsets.only(right: 6),
+                                decoration: const BoxDecoration(
+                                  color: Color(0xFF10B981),
+                                  shape: BoxShape.circle,
+                                ),
+                              )
+                            else
+                              const Padding(
+                                padding: EdgeInsets.only(right: 4),
+                                child: Icon(Icons.login_rounded,
+                                    size: 14, color: Colors.white),
+                              ),
+                            Text(
+                              logged ? uname : '登录',
+                              style: TextStyle(
+                                color: logged
+                                    ? const Color(0xFF0F172A)
+                                    : Colors.white,
+                                fontSize: 12.5,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                );
+              }),
+            ],
+            bottom: PreferredSize(
+              preferredSize: const Size.fromHeight(1),
+              child: Container(height: 1, color: const Color(0xFFE5EAF2)),
+            ),
+          ),"""),
+        ("""          bottomNavigationBar: BottomNavigationBar(
+            key: navigationBarKey,
+            items: _pages
+                .map((page) =>
+                    BottomNavigationBarItem(icon: page.icon, label: page.title))
+                .toList(),
+            currentIndex: _selectedIndex,
+            type: BottomNavigationBarType.fixed,
+            selectedItemColor: MyTheme.accent, //
+            unselectedItemColor: MyTheme.darkGray,""",
+         """          bottomNavigationBar: BottomNavigationBar(
+            key: navigationBarKey,
+            backgroundColor: Colors.white,
+            elevation: 8,
+            items: _pages
+                .map((page) =>
+                    BottomNavigationBarItem(icon: page.icon, label: page.title))
+                .toList(),
+            currentIndex: _selectedIndex,
+            type: BottomNavigationBarType.fixed,
+            selectedItemColor: const Color(0xFF2563EB),
+            unselectedItemColor: const Color(0xFF64748B),"""),
+    ]
+    if android_controller_only:
+        home_edits.append((
+            """    if (isAndroid && !bind.isOutgoingOnly()) {
+      _chatPageTabIndex = _pages.length;
+      _pages.addAll([ChatPage(type: ChatPageType.mobileMain), ServerPage()]);
+    }""",
+            """    // chuanyue controller-only: omit ChatPage and ServerPage tabs""",
+        ))
+    edit("flutter/lib/mobile/pages/home_page.dart", home_edits, src)
+
+    # 5) 生成手机远控画面 UU 风格 UI 组件（修复操作弹窗灰块、横屏防误触安全边距与单行紧凑键盘条）
+    mobile_ui = r"""import 'dart:math' as math;
+
+import 'package:flutter/material.dart';
+import 'package:flutter_hbb/common.dart';
+import 'package:flutter_hbb/consts.dart';
+import 'package:flutter_hbb/models/model.dart';
+import 'package:flutter_hbb/models/platform_model.dart';
+import 'package:get/get.dart';
+
+class ChuanyuePortraitBottomBar extends StatelessWidget {
+  final FFI ffi;
+  final VoidCallback onShowAllWindows;
+  final VoidCallback onShowDesktop;
+  final VoidCallback onOpenKeyboard;
+  final VoidCallback onOpenDrawer;
+
+  const ChuanyuePortraitBottomBar({
+    Key? key,
+    required this.ffi,
+    required this.onShowAllWindows,
+    required this.onShowDesktop,
+    required this.onOpenKeyboard,
+    required this.onOpenDrawer,
+  }) : super(key: key);
+
+  @override
+  Widget build(BuildContext context) {
+    final canInput = !isWebDesktop && !ffi.ffiModel.viewOnly && ffi.ffiModel.keyboard;
+    return Container(
+      decoration: const BoxDecoration(
+        color: Color(0xEA0D1017),
+        border: Border(top: BorderSide(color: Color(0x1FFFFFFF), width: 0.6)),
+      ),
+      child: SafeArea(
+        top: false,
+        child: SizedBox(
+          height: 58,
+          child: Row(
+            children: [
+              if (!ffi.ffiModel.isPeerAndroid && canInput) ...[
+                Expanded(
+                  child: _item(
+                    icon: Icons.view_carousel_outlined,
+                    label: '展示所有窗口',
+                    onTap: onShowAllWindows,
+                  ),
+                ),
+                Expanded(
+                  child: _item(
+                    icon: Icons.desktop_windows_outlined,
+                    label: '显示桌面',
+                    onTap: onShowDesktop,
+                  ),
+                ),
+              ],
+              if (canInput)
+                Expanded(
+                  child: _item(
+                    icon: Icons.keyboard_alt_outlined,
+                    label: '键盘',
+                    onTap: onOpenKeyboard,
+                  ),
+                ),
+              Expanded(
+                child: _item(
+                  icon: Icons.tune_rounded,
+                  label: '操作',
+                  onTap: onOpenDrawer,
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _item({
+    required IconData icon,
+    required String label,
+    required VoidCallback onTap,
+  }) {
+    return InkWell(
+      onTap: onTap,
+      child: Column(
+        mainAxisAlignment: MainAxisAlignment.center,
+        children: [
+          Icon(icon, color: Colors.white, size: 21),
+          const SizedBox(height: 3),
+          Text(
+            label,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: const TextStyle(color: Color(0xFFE2E8F0), fontSize: 10.5),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class ChuanyueLandscapeRightRail extends StatelessWidget {
+  final FFI ffi;
+  final bool expanded;
+  final VoidCallback onToggleExpand;
+  final VoidCallback onRotateScreen;
+  final VoidCallback onOpenDrawer;
+  final VoidCallback onOpenKeyboard;
+  final VoidCallback onShowDesktop;
+  final VoidCallback onShowAllWindows;
+
+  const ChuanyueLandscapeRightRail({
+    Key? key,
+    required this.ffi,
+    required this.expanded,
+    required this.onToggleExpand,
+    required this.onRotateScreen,
+    required this.onOpenDrawer,
+    required this.onOpenKeyboard,
+    required this.onShowDesktop,
+    required this.onShowAllWindows,
+  }) : super(key: key);
+
+  @override
+  Widget build(BuildContext context) {
+    final rightInset = math.max(MediaQuery.of(context).viewPadding.right, 18.0) + 10.0;
+    if (!expanded) {
+      return Align(
+        alignment: Alignment.topRight,
+        child: Padding(
+          padding: EdgeInsets.only(top: 16, right: rightInset),
+          child: Material(
+            color: Colors.transparent,
+            child: InkWell(
+              onTap: onToggleExpand,
+              borderRadius: BorderRadius.circular(14),
+              child: Container(
+                width: 42,
+                height: 42,
+                decoration: BoxDecoration(
+                  color: const Color(0xCC111622),
+                  borderRadius: BorderRadius.circular(14),
+                  border: Border.all(color: Colors.white30, width: 1.0),
+                  boxShadow: const [
+                    BoxShadow(
+                      color: Color(0x44000000),
+                      blurRadius: 8,
+                      offset: Offset(0, 2),
+                    ),
+                  ],
+                ),
+                child: const Icon(Icons.tune_rounded,
+                    color: Colors.white, size: 20),
+              ),
+            ),
+          ),
+        ),
+      );
+    }
+
+    final canInput = !isWebDesktop && !ffi.ffiModel.viewOnly && ffi.ffiModel.keyboard;
+    return Align(
+      alignment: Alignment.centerRight,
+      child: Padding(
+        padding: EdgeInsets.only(right: rightInset, top: 8, bottom: 8),
+        child: Material(
+          color: Colors.transparent,
+          child: Container(
+            width: 62,
+            decoration: BoxDecoration(
+              color: const Color(0xE6101520),
+              borderRadius: BorderRadius.circular(16),
+              border: Border.all(color: Colors.white24, width: 0.9),
+              boxShadow: const [
+                BoxShadow(
+                  color: Color(0x55000000),
+                  blurRadius: 14,
+                  offset: Offset(0, 4),
+                ),
+              ],
+            ),
+            child: SingleChildScrollView(
+              padding: const EdgeInsets.symmetric(vertical: 6),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  _railBtn(Icons.tune_rounded, '操作', onOpenDrawer),
+                  _railBtn(Icons.screen_rotation_rounded, '旋转', onRotateScreen,
+                      color: Colors.lightBlueAccent),
+                  if (canInput)
+                    _railBtn(Icons.keyboard_alt_outlined, '键盘', onOpenKeyboard),
+                  if (!ffi.ffiModel.isPeerAndroid && canInput) ...[
+                    _railBtn(Icons.desktop_windows_outlined, '显示桌面', onShowDesktop),
+                    _railBtn(Icons.view_carousel_outlined, '所有窗口', onShowAllWindows),
+                  ],
+                  const Divider(height: 8, color: Colors.white12),
+                  InkWell(
+                    onTap: onToggleExpand,
+                    borderRadius: BorderRadius.circular(10),
+                    child: const Padding(
+                      padding: EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(Icons.chevron_right_rounded,
+                              color: Colors.white70, size: 18),
+                          Text('收起',
+                              style: TextStyle(
+                                  color: Colors.white70, fontSize: 9.5)),
+                        ],
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _railBtn(IconData icon, String label, VoidCallback onTap,
+      {Color color = Colors.white}) {
+    return InkWell(
+      onTap: onTap,
+      borderRadius: BorderRadius.circular(10),
+      child: Container(
+        width: 56,
+        padding: const EdgeInsets.symmetric(vertical: 6, horizontal: 2),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(icon, size: 20, color: color),
+            const SizedBox(height: 2),
+            Text(
+              label,
+              textAlign: TextAlign.center,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(color: Color(0xFFE2E8F0), fontSize: 10),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class ChuanyueCompactKeyboardBar extends StatelessWidget {
+  final VoidCallback onHideKeyboard;
+  final void Function(String keyName) onInputKey;
+  final void Function(String keyName, {bool ctrl, bool alt, bool command})
+      onSendCombo;
+
+  const ChuanyueCompactKeyboardBar({
+    Key? key,
+    required this.onHideKeyboard,
+    required this.onInputKey,
+    required this.onSendCombo,
+  }) : super(key: key);
+
+  @override
+  Widget build(BuildContext context) {
+    Widget pill(String label, VoidCallback onTap, {bool primary = false}) {
+      return Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 3, vertical: 4),
+        child: Material(
+          color: primary ? const Color(0xFF2563EB) : const Color(0xFF262D3B),
+          borderRadius: BorderRadius.circular(7),
+          child: InkWell(
+            borderRadius: BorderRadius.circular(7),
+            onTap: onTap,
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+              child: Text(
+                label,
+                style: const TextStyle(
+                  color: Colors.white,
+                  fontSize: 12,
+                  fontWeight: FontWeight.w500,
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+    }
+
+    return Container(
+      height: 38,
+      color: const Color(0xDF0F141E),
+      padding: const EdgeInsets.symmetric(horizontal: 6),
+      child: ListView(
+        scrollDirection: Axis.horizontal,
+        children: [
+          pill('收起', onHideKeyboard, primary: true),
+          pill('Esc', () => onInputKey('VK_ESCAPE')),
+          pill('退格', () => onInputKey('VK_BACK')),
+          pill('回车', () => onInputKey('VK_RETURN')),
+          pill('Ctrl+C', () => onSendCombo('VK_C', ctrl: true)),
+          pill('Ctrl+V', () => onSendCombo('VK_V', ctrl: true)),
+          pill('Ctrl+A', () => onSendCombo('VK_A', ctrl: true)),
+          pill('Tab', () => onInputKey('VK_TAB')),
+        ],
+      ),
+    );
+  }
+}
+
+void showChuanyueActionSheet({
+  required BuildContext context,
+  required FFI ffi,
+  required SessionID sessionId,
+  required VoidCallback onDisconnect,
+  required VoidCallback onRotateScreen,
+  required VoidCallback onResetView,
+  required VoidCallback onOpenOptions,
+  required VoidCallback onOpenMoreActions,
+  required VoidCallback onShowGestureHelp,
+  required void Function(String keyName,
+          {bool ctrl, bool alt, bool command})
+      onSendCombo,
+  required void Function(String keyName) onInputKey,
+}) {
+  final isMuted =
+      bind.sessionGetToggleOptionSync(sessionId: sessionId, arg: 'disable-audio').obs;
+  final isTouchRx = ffi.ffiModel.touchMode.obs;
+
+  showModalBottomSheet<void>(
+    context: context,
+    isScrollControlled: true,
+    backgroundColor: Colors.transparent,
+    builder: (ctx) {
+      Widget topTile({
+        required IconData icon,
+        required String label,
+        required VoidCallback onTap,
+        Color iconColor = Colors.white,
+      }) {
+        return Expanded(
+          child: Material(
+            color: const Color(0xFF2C313C),
+            borderRadius: BorderRadius.circular(14),
+            child: InkWell(
+              borderRadius: BorderRadius.circular(14),
+              onTap: onTap,
+              child: Padding(
+                padding: const EdgeInsets.symmetric(vertical: 14),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(icon, color: iconColor, size: 24),
+                    const SizedBox(height: 6),
+                    Text(label,
+                        style: const TextStyle(
+                            color: Colors.white, fontSize: 12)),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        );
+      }
+
+      Widget listTile({
+        required IconData icon,
+        required String title,
+        required VoidCallback onTap,
+      }) {
+        return ListTile(
+          dense: true,
+          leading: Icon(icon, color: const Color(0xFFCBD5E1), size: 20),
+          title: Text(title,
+              style: const TextStyle(color: Colors.white, fontSize: 14)),
+          trailing: const Icon(Icons.chevron_right,
+              color: Color(0xFF64748B), size: 18),
+          onTap: () {
+            Navigator.of(ctx).pop();
+            onTap();
+          },
+        );
+      }
+
+      Widget quickKey(String label, VoidCallback onTap) {
+        return ActionChip(
+          backgroundColor: const Color(0xFF2C313C),
+          side: const BorderSide(color: Color(0xFF3E4554)),
+          label: Text(label,
+              style: const TextStyle(color: Colors.white, fontSize: 12)),
+          onPressed: () {
+            Navigator.of(ctx).pop();
+            onTap();
+          },
+        );
+      }
+
+      return SafeArea(
+        top: false,
+        child: Container(
+          constraints: BoxConstraints(
+            maxHeight: MediaQuery.of(ctx).size.height * 0.82,
+          ),
+          decoration: const BoxDecoration(
+            color: Color(0xFF191D24),
+            borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
+          ),
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.fromLTRB(16, 10, 16, 20),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Center(
+                  child: Container(
+                    width: 38,
+                    height: 4,
+                    margin: const EdgeInsets.only(bottom: 14),
+                    decoration: BoxDecoration(
+                      color: const Color(0xFF475569),
+                      borderRadius: BorderRadius.circular(2),
+                    ),
+                  ),
+                ),
+                // Top 4-grid tiles (matching UU 远程 screenshot 3)
+                Row(
+                  children: [
+                    topTile(
+                      icon: Icons.logout_rounded,
+                      label: '退出远控',
+                      iconColor: const Color(0xFFF87171),
+                      onTap: () {
+                        Navigator.of(ctx).pop();
+                        onDisconnect();
+                      },
+                    ),
+                    const SizedBox(width: 10),
+                    topTile(
+                      icon: Icons.screen_rotation_rounded,
+                      label: '旋转屏幕',
+                      iconColor: const Color(0xFF60A5FA),
+                      onTap: () {
+                        Navigator.of(ctx).pop();
+                        onRotateScreen();
+                      },
+                    ),
+                    const SizedBox(width: 10),
+                    Obx(() => topTile(
+                          icon: isMuted.value
+                              ? Icons.volume_off_rounded
+                              : Icons.volume_up_rounded,
+                          label: isMuted.value ? '已静音' : '声音',
+                          onTap: () {
+                            bind.sessionToggleOption(
+                                sessionId: sessionId, value: 'disable-audio');
+                            isMuted.value = !isMuted.value;
+                          },
+                        )),
+                    const SizedBox(width: 10),
+                    topTile(
+                      icon: Icons.fit_screen_rounded,
+                      label: '画面复位',
+                      onTap: () {
+                        Navigator.of(ctx).pop();
+                        onResetView();
+                      },
+                    ),
+                  ],
+                ),
+                if (!ffi.ffiModel.isPeerAndroid) ...[
+                  const SizedBox(height: 16),
+                  const Text('操控模式',
+                      style:
+                          TextStyle(color: Color(0xFF94A3B8), fontSize: 12.5)),
+                  const SizedBox(height: 8),
+                  Obx(() {
+                    final isTouch = isTouchRx.value;
+                    return Container(
+                      height: 46,
+                      padding: const EdgeInsets.all(4),
+                      decoration: BoxDecoration(
+                        color: const Color(0xFF2C313C),
+                        borderRadius: BorderRadius.circular(12),
+                      ),
+                      child: Row(
+                        children: [
+                          Expanded(
+                            child: GestureDetector(
+                              onTap: () {
+                                if (!isTouch) {
+                                  ffi.ffiModel.toggleTouchMode();
+                                  isTouchRx.value = ffi.ffiModel.touchMode;
+                                  bind.mainSetLocalOption(
+                                      key: kOptionTouchMode, value: 'Y');
+                                }
+                              },
+                              child: Container(
+                                alignment: Alignment.center,
+                                decoration: BoxDecoration(
+                                  color: isTouch
+                                      ? const Color(0xFF2563EB)
+                                      : Colors.transparent,
+                                  borderRadius: BorderRadius.circular(9),
+                                ),
+                                child: Text(
+                                  '屏幕触控',
+                                  style: TextStyle(
+                                    color: isTouch
+                                        ? Colors.white
+                                        : const Color(0xFFCBD5E1),
+                                    fontSize: 13.5,
+                                    fontWeight: isTouch
+                                        ? FontWeight.w600
+                                        : FontWeight.normal,
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ),
+                          Expanded(
+                            child: GestureDetector(
+                              onTap: () {
+                                if (isTouch) {
+                                  ffi.ffiModel.toggleTouchMode();
+                                  isTouchRx.value = ffi.ffiModel.touchMode;
+                                  bind.mainSetLocalOption(
+                                      key: kOptionTouchMode, value: 'N');
+                                }
+                              },
+                              child: Container(
+                                alignment: Alignment.center,
+                                decoration: BoxDecoration(
+                                  color: !isTouch
+                                      ? const Color(0xFF2563EB)
+                                      : Colors.transparent,
+                                  borderRadius: BorderRadius.circular(9),
+                                ),
+                                child: Text(
+                                  '鼠标指针',
+                                  style: TextStyle(
+                                    color: !isTouch
+                                        ? Colors.white
+                                        : const Color(0xFFCBD5E1),
+                                    fontSize: 13.5,
+                                    fontWeight: !isTouch
+                                        ? FontWeight.w600
+                                        : FontWeight.normal,
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    );
+                  }),
+                ],
+                const SizedBox(height: 16),
+                // Grouped cards (matching UU 远程 screenshot 4)
+                Container(
+                  decoration: BoxDecoration(
+                    color: const Color(0xFF252A34),
+                    borderRadius: BorderRadius.circular(14),
+                  ),
+                  child: Column(
+                    children: [
+                      listTile(
+                        icon: Icons.tv_rounded,
+                        title: '显示与画质设置',
+                        onTap: onOpenOptions,
+                      ),
+                      const Divider(height: 1, color: Color(0xFF333946)),
+                      listTile(
+                        icon: Icons.touch_app_rounded,
+                        title: '手势操作说明',
+                        onTap: onShowGestureHelp,
+                      ),
+                      const Divider(height: 1, color: Color(0xFF333946)),
+                      listTile(
+                        icon: Icons.apps_rounded,
+                        title: '文件传输 / 音频 / 更多功能',
+                        onTap: onOpenMoreActions,
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(height: 14),
+                const Text('系统快捷操作',
+                    style:
+                        TextStyle(color: Color(0xFF94A3B8), fontSize: 12.5)),
+                const SizedBox(height: 8),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 6,
+                  children: [
+                    quickKey('Ctrl+Alt+Del',
+                        () => bind.sessionCtrlAltDel(sessionId: sessionId)),
+                    quickKey('复制 Ctrl+C',
+                        () => onSendCombo('VK_C', ctrl: true)),
+                    quickKey('粘贴 Ctrl+V',
+                        () => onSendCombo('VK_V', ctrl: true)),
+                    quickKey('全选 Ctrl+A',
+                        () => onSendCombo('VK_A', ctrl: true)),
+                    quickKey('撤销 Ctrl+Z',
+                        () => onSendCombo('VK_Z', ctrl: true)),
+                    quickKey('切窗 Alt+Tab',
+                        () => onSendCombo('VK_TAB', alt: true)),
+                    quickKey('锁屏 Win+L',
+                        () => onSendCombo('VK_L', command: true)),
+                    quickKey('回车 Enter', () => onInputKey('VK_RETURN')),
+                  ],
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+    },
+  );
+}
+"""
+    mob_ui_path = src / "flutter/lib/mobile/widgets/chuanyue_mobile_remote_ui.dart"
+    mob_ui_path.parent.mkdir(parents=True, exist_ok=True)
+    if not mob_ui_path.exists() or mob_ui_path.read_text(encoding="utf-8") != mobile_ui:
+        mob_ui_path.write_text(mobile_ui, encoding="utf-8")
+        changed.append("flutter/lib/mobile/widgets/chuanyue_mobile_remote_ui.dart")
+
+    # 6) 手机远控页接入：全屏 Stack + resizeToAvoidBottomInset:false + PopScope 返回确认 + 紧凑键盘条
+    edit("flutter/lib/mobile/pages/remote_page.dart", [
+        ("import '../widgets/custom_scale_widget.dart';",
+         "import '../widgets/custom_scale_widget.dart';\nimport '../widgets/chuanyue_mobile_remote_ui.dart';"),
+        ("SystemChrome.setEnabledSystemUIMode(SystemUiMode.manual, overlays: []);",
+         "SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);"),
+        ("""      _timer = Timer(kMobileDelaySoftKeyboardFocus, () {
+        SystemChrome.setEnabledSystemUIMode(SystemUiMode.manual,
+            overlays: SystemUiOverlay.values);
+        _mobileFocusNode.requestFocus();
+      });""",
+         """      _timer = Timer(kMobileDelaySoftKeyboardFocus, () {
+        SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
+        _mobileFocusNode.requestFocus();
+      });"""),
+        ("""                        : SafeArea(
+                            child:
+                                OrientationBuilder(builder: (ctx, orientation) {""",
+         """                        : SafeArea(
+                            top: false,
+                            bottom: false,
+                            left: false,
+                            right: false,
+                            child:
+                                OrientationBuilder(builder: (ctx, orientation) {"""),
+        ("  bool _showGestureHelp = false;",
+         "  bool _showGestureHelp = false;\n  bool _cyRightRailExpanded = true;\n  bool _cyRetryingDirect = false;\n  bool? _cyForceLandscape;"),
+        ("""  void onSoftKeyboardChanged(bool visible) {
+    if (!visible) {""",
+         """  void onSoftKeyboardChanged(bool visible) {
+    if (!visible) {
+      if (_showEdit && mounted) {
+        _cyCloseKeyboard();
+      }"""),
+        ("""      if (mounted) {
+        toolbarControls(context, widget.id, gFFI);""",
+         """      if (mounted) {
+        WidgetsBinding.instance.addPostFrameCallback((_) => _cyApplyAdaptiveFit());
+        toolbarControls(context, widget.id, gFFI);"""),
+        ("""    await SystemChrome.setEnabledSystemUIMode(SystemUiMode.manual,
+        overlays: SystemUiOverlay.values);""",
+         """    await SystemChrome.setPreferredOrientations([]);
+    await SystemChrome.setEnabledSystemUIMode(SystemUiMode.manual,
+        overlays: SystemUiOverlay.values);"""),
+        ("""    final showActionButton = !_showBar || keyboardIsVisible || _showGestureHelp;
+
+    return WillPopScope(
+      onWillPop: () async {
+        clientClose(sessionId, gFFI);
+        return false;
+      },
+      child: Scaffold(""",
+         """    final showActionButton = _showGestureHelp;
+
+    return PopScope(
+      canPop: false,
+      onPopInvoked: (didPop) async {
+        if (didPop) return;
+        await _cyHandleMobileBack();
+      },
+      child: Scaffold(
+          resizeToAvoidBottomInset: false,"""),
+        ("""            Obx(() {
+              final chatKeyboardRequested =
+                  gFFI.chatModel.softKeyboardRequested.value;
+              return KeyHelpTools(
+                  keyboardIsVisible: keyboardVisibilityController.isVisible &&
+                      (_showEdit || chatKeyboardRequested),
+                  showGestureHelp: _showGestureHelp);
+            }),""",
+         """            const SizedBox.shrink(),"""),
+        ("""          bottomNavigationBar: Obx(() => Stack(
+                alignment: Alignment.bottomCenter,
+                children: [
+                  gFFI.ffiModel.pi.isSet.isTrue &&
+                          gFFI.ffiModel.waitForFirstImage.isTrue
+                      ? emptyOverlay(MyTheme.canvasColor)
+                      : () {
+                          gFFI.ffiModel.tryShowAndroidActionsOverlay();
+                          return Offstage();
+                        }(),
+                  _bottomWidget(),
+                  gFFI.ffiModel.pi.isSet.isFalse
+                      ? emptyOverlay(MyTheme.canvasColor)
+                      : Offstage(),
+                ],
+              )),""",
+         """          bottomNavigationBar: Obx(() {
+            if (gFFI.ffiModel.pi.isSet.isTrue &&
+                gFFI.ffiModel.waitForFirstImage.isFalse) {
+              gFFI.ffiModel.tryShowAndroidActionsOverlay();
+            }
+            if (gFFI.ffiModel.pi.isSet.isFalse ||
+                gFFI.ffiModel.waitForFirstImage.isTrue) {
+              return emptyOverlay(MyTheme.canvasColor);
+            }
+            return _showGestureHelp ? getGestureHelp() : const SizedBox.shrink();
+          }),"""),
+        ("""                            OrientationBuilder(builder: (ctx, orientation) {
+                              if (_currentOrientation != orientation) {
+                                Timer(const Duration(milliseconds: 200), () {
+                                  gFFI.dialogManager
+                                      .resetMobileActionsOverlay(ffi: gFFI);
+                                  _currentOrientation = orientation;
+                                  gFFI.canvasModel.updateViewStyle();
+                                });
+                              }
+                              return Container(
+                                color: MyTheme.canvasColor,
+                                child: inputModel.isPhysicalMouse.value
+                                    ? getBodyForMobile()
+                                    : RawTouchGestureDetectorRegion(
+                                        child: getBodyForMobile(),
+                                        ffi: gFFI,
+                                      ),
+                              );
+                            }),""",
+         """                            OrientationBuilder(builder: (ctx, orientation) {
+                              if (_currentOrientation != orientation) {
+                                _currentOrientation = orientation;
+                                Timer(const Duration(milliseconds: 260), () {
+                                  if (!mounted) return;
+                                  gFFI.dialogManager
+                                      .resetMobileActionsOverlay(ffi: gFFI);
+                                  _cyApplyAdaptiveFit();
+                                });
+                                Timer(const Duration(milliseconds: 560), () {
+                                  if (!mounted) return;
+                                  _cyApplyAdaptiveFit();
+                                });
+                              }
+                              final canvasChild = inputModel.isPhysicalMouse.value
+                                  ? getBodyForMobile()
+                                  : RawTouchGestureDetectorRegion(
+                                      child: getBodyForMobile(),
+                                      ffi: gFFI,
+                                    );
+                              final bottomInset =
+                                  MediaQuery.of(context).viewInsets.bottom;
+                              final keyboardActive =
+                                  _showEdit || keyboardIsVisible;
+                              final showControls = !keyboardActive &&
+                                  !_showGestureHelp &&
+                                  gFFI.ffiModel.pi.isSet.isTrue &&
+                                  gFFI.ffiModel.waitForFirstImage.isFalse;
+                              return Container(
+                                color: MyTheme.canvasColor,
+                                child: Stack(
+                                  children: [
+                                    Positioned.fill(child: canvasChild),
+                                    if (showControls &&
+                                        orientation == Orientation.portrait)
+                                      Positioned(
+                                        left: 0,
+                                        right: 0,
+                                        bottom: 0,
+                                        child: ChuanyuePortraitBottomBar(
+                                          ffi: gFFI,
+                                          onShowAllWindows: () => _cySendCombo(
+                                              'VK_TAB',
+                                              command: true),
+                                          onShowDesktop: () => _cySendCombo(
+                                              'VK_D',
+                                              command: true),
+                                          onOpenKeyboard: openKeyboard,
+                                          onOpenDrawer: _openChuanyueSheet,
+                                        ),
+                                      ),
+                                    if (showControls &&
+                                        orientation == Orientation.landscape)
+                                      Positioned.fill(
+                                        child: ChuanyueLandscapeRightRail(
+                                          ffi: gFFI,
+                                          expanded: _cyRightRailExpanded,
+                                          onToggleExpand: _cyToggleRightRail,
+                                          onRotateScreen: () =>
+                                              _cyToggleOrientation(orientation),
+                                          onOpenDrawer: _openChuanyueSheet,
+                                          onOpenKeyboard: openKeyboard,
+                                          onShowDesktop: () => _cySendCombo(
+                                              'VK_D',
+                                              command: true),
+                                          onShowAllWindows: () => _cySendCombo(
+                                              'VK_TAB',
+                                              command: true),
+                                        ),
+                                      ),
+                                    if (showControls &&
+                                        !(keyboardActive && bottomInset <= 0))
+                                      Positioned(
+                                        top: MediaQuery.of(context)
+                                                .padding
+                                                .top +
+                                            8,
+                                        left: 10,
+                                        child: Obx(() {
+                                          final tag = ConnectionTypeState.tag(
+                                              widget.id);
+                                          if (!Get.isRegistered<ConnectionType>(
+                                              tag: tag)) {
+                                            return const SizedBox.shrink();
+                                          }
+                                          final ct =
+                                              ConnectionTypeState.find(
+                                                  widget.id);
+                                          if (ct.direct.value ==
+                                              kInvalidValueStr) {
+                                            return const SizedBox.shrink();
+                                          }
+                                          final isDirect = ct.direct.value ==
+                                              ConnectionType.strDirect;
+                                          final st = ct.stream_type.value;
+                                          final badgeText = isDirect
+                                              ? (st.startsWith('WebRTC')
+                                                  ? 'P2P·ICE'
+                                                  : (st == 'UDP' || st == 'IPv6'
+                                                      ? 'P2P·$st'
+                                                      : '直连·${st.isEmpty ? 'TCP' : st}'))
+                                              : (_cyRetryingDirect
+                                                  ? '中继·重连中'
+                                                  : '中继·重试直连');
+                                          return Material(
+                                            color: Colors.transparent,
+                                            child: InkWell(
+                                              onTap: (isDirect ||
+                                                      _cyRetryingDirect)
+                                                  ? null
+                                                  : () async {
+                                                      setState(() {
+                                                        _cyRetryingDirect =
+                                                            true;
+                                                      });
+                                                      try {
+                                                        final status = await bind
+                                                            .sessionPrepareRetryDirect(
+                                                                sessionId:
+                                                                    sessionId);
+                                                        if (status == 'proxy') {
+                                                          showToast(
+                                                              '当前代理设置限制直连，请检查代理配置');
+                                                          return;
+                                                        }
+                                                        if (status == 'ws') {
+                                                          showToast(
+                                                              '当前使用 WebSocket 传输，直连受限');
+                                                          return;
+                                                        }
+                                                        if (status ==
+                                                            'connecting') {
+                                                          showToast(
+                                                              '正在重连中，请稍候...');
+                                                          return;
+                                                        }
+                                                        if (status ==
+                                                            'not_found') {
+                                                          showToast(
+                                                              '当前会话已关闭，请重新连接');
+                                                          return;
+                                                        }
+                                                        if (status ==
+                                                            'ok_cleared') {
+                                                          showToast(
+                                                              '已解除强制中继锁定，正在重试直连...');
+                                                        }
+                                                        gFFI.ffiModel
+                                                            .waitForFirstImage
+                                                            .value = true;
+                                                        gFFI.ffiModel.reconnect(
+                                                            gFFI.dialogManager,
+                                                            sessionId,
+                                                            false);
+                                                      } catch (e) {
+                                                        showToast(
+                                                            '重试直连失败：$e');
+                                                      } finally {
+                                                        Future.delayed(
+                                                            const Duration(
+                                                                milliseconds:
+                                                                    800), () {
+                                                          if (mounted) {
+                                                            setState(() {
+                                                              _cyRetryingDirect =
+                                                                  false;
+                                                            });
+                                                          }
+                                                        });
+                                                      }
+                                                    },
+                                              borderRadius:
+                                                  BorderRadius.circular(999),
+                                              child: Container(
+                                                padding:
+                                                    const EdgeInsets.symmetric(
+                                                        horizontal: 9,
+                                                        vertical: 4),
+                                                decoration: BoxDecoration(
+                                                  color:
+                                                      const Color(0xCC0F172A),
+                                                  borderRadius:
+                                                      BorderRadius.circular(
+                                                          999),
+                                                  border: Border.all(
+                                                    color: isDirect
+                                                        ? const Color(
+                                                            0x8810B981)
+                                                        : const Color(
+                                                            0x88EF4444),
+                                                  ),
+                                                ),
+                                                child: Row(
+                                                  mainAxisSize:
+                                                      MainAxisSize.min,
+                                                  children: [
+                                                    Container(
+                                                      width: 7,
+                                                      height: 7,
+                                                      decoration: BoxDecoration(
+                                                        color: isDirect
+                                                            ? const Color(
+                                                                0xFF10B981)
+                                                            : const Color(
+                                                                0xFFEF4444),
+                                                        shape: BoxShape.circle,
+                                                      ),
+                                                    ),
+                                                    const SizedBox(width: 5),
+                                                    Text(
+                                                      badgeText,
+                                                      style: const TextStyle(
+                                                        color: Colors.white,
+                                                        fontSize: 11,
+                                                        fontWeight:
+                                                            FontWeight.w500,
+                                                      ),
+                                                    ),
+                                                  ],
+                                                ),
+                                              ),
+                                            ),
+                                          );
+                                        }),
+                                      ),
+                                    if (keyboardActive && bottomInset > 0)
+                                      Positioned(
+                                        left: 0,
+                                        right: 0,
+                                        bottom: bottomInset,
+                                        child: ChuanyueCompactKeyboardBar(
+                                          onHideKeyboard: _cyCloseKeyboard,
+                                          onInputKey: (k) =>
+                                              inputModel.inputKey(k),
+                                          onSendCombo: _cySendCombo,
+                                        ),
+                                      ),
+                                    if (keyboardActive && bottomInset <= 0)
+                                      Positioned(
+                                        left: 0,
+                                        right: 0,
+                                        top: 0,
+                                        child: SafeArea(
+                                          bottom: false,
+                                          child: ChuanyueCompactKeyboardBar(
+                                            onHideKeyboard: _cyCloseKeyboard,
+                                            onInputKey: (k) =>
+                                                inputModel.inputKey(k),
+                                            onSendCombo: _cySendCombo,
+                                          ),
+                                        ),
+                                      ),
+                                  ],
+                                ),
+                              );
+                            }),"""),
+        ("""  // * Currently mobile does not enable map mode""",
+         """  Future<void> _cyApplyAdaptiveFit() async {
+    if (!mounted) return;
+    await bind.sessionSetViewStyle(
+        sessionId: sessionId, value: kRemoteViewStyleAdaptive);
+    await gFFI.canvasModel.updateViewStyle();
+    gFFI.canvasModel.reset();
+  }
+
+  void _cyCloseKeyboard() {
+    _timer?.cancel();
+    if (_showEdit && mounted) {
+      setState(() => _showEdit = false);
+    }
+    gFFI.invokeMethod("enable_soft_keyboard", false);
+    _mobileFocusNode.unfocus();
+    SystemChannels.textInput.invokeMethod('TextInput.hide');
+    _physicalFocusNode.requestFocus();
+  }
+
+  Future<void> _cyDisconnectAndExit() async {
+    _cyCloseKeyboard();
+    await SystemChrome.setPreferredOrientations([]);
+    closeConnection();
+  }
+
+  Future<void> _cyHandleMobileBack() async {
+    if (_showEdit || keyboardVisibilityController.isVisible) {
+      _cyCloseKeyboard();
+      return;
+    }
+    if (_showGestureHelp && mounted) {
+      setState(() => _showGestureHelp = false);
+      return;
+    }
+    if (!mounted) return;
+    final exit = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('退出远程控制'),
+        content: const Text('确定断开当前连接并返回设备列表？'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: const Text('取消'),
+          ),
+          ElevatedButton(
+            onPressed: () => Navigator.of(ctx).pop(true),
+            child: const Text('断开并返回'),
+          ),
+        ],
+      ),
+    );
+    if (exit == true) {
+      await _cyDisconnectAndExit();
+    }
+  }
+
+  Future<void> _cyToggleOrientation(Orientation current) async {
+    final goLandscape = _cyForceLandscape != null
+        ? !_cyForceLandscape!
+        : (current == Orientation.portrait);
+    _cyForceLandscape = goLandscape;
+    if (goLandscape) {
+      await SystemChrome.setPreferredOrientations([
+        DeviceOrientation.landscapeLeft,
+        DeviceOrientation.landscapeRight,
+      ]);
+    } else {
+      await SystemChrome.setPreferredOrientations([
+        DeviceOrientation.portraitUp,
+      ]);
+    }
+    Timer(const Duration(milliseconds: 300), () {
+      if (mounted) _cyApplyAdaptiveFit();
+    });
+    Timer(const Duration(milliseconds: 650), () {
+      if (mounted) _cyApplyAdaptiveFit();
+    });
+  }
+
+  void _cySendCombo(String keyName,
+      {bool ctrl = false, bool alt = false, bool command = false}) {
+    if (!gFFI.ffiModel.keyboard) return;
+    bind.sessionInputKey(
+      sessionId: sessionId,
+      name: keyName,
+      down: false,
+      press: true,
+      alt: alt,
+      ctrl: ctrl,
+      shift: false,
+      command: command,
+    );
+  }
+
+  void _cyToggleRightRail() {
+    setState(() => _cyRightRailExpanded = !_cyRightRailExpanded);
+  }
+
+  void _openChuanyueSheet() {
+    _cyCloseKeyboard();
+    showChuanyueActionSheet(
+      context: context,
+      ffi: gFFI,
+      sessionId: sessionId,
+      onDisconnect: () => _cyDisconnectAndExit(),
+      onRotateScreen: () =>
+          _cyToggleOrientation(_currentOrientation ?? Orientation.portrait),
+      onResetView: _cyApplyAdaptiveFit,
+      onOpenOptions: () => showOptions(context, widget.id, gFFI.dialogManager),
+      onOpenMoreActions: () => showActions(widget.id),
+      onShowGestureHelp: () => setState(() => _showGestureHelp = true),
+      onSendCombo: _cySendCombo,
+      onInputKey: (k) => inputModel.inputKey(k),
+    );
+  }
+
+  // * Currently mobile does not enable map mode"""),
+    ], src)
+
+    # 6.5) 手机端全屏沉浸式画布不再因 viewInsets.bottom 或状态栏/导航栏内边距缩放或下移
+    edit("flutter/lib/models/model.dart", [
+        ("""    if (isMobile) {
+      // Account for horizontal safe area insets on both orientations.
+      w = w - mediaData.padding.left - mediaData.padding.right;
+      // Vertically, subtract the bottom keyboard inset (viewInsets.bottom) and any
+      // bottom overlay (e.g. key-help tools) so the canvas is not covered.
+      h = h -
+          mediaData.viewInsets.bottom -
+          (parent.target?.cursorModel.keyHelpToolsRectToAdjustCanvas?.bottom ??
+              0);
+      // Orientation-specific handling:
+      //  - Portrait: additionally subtract top padding (e.g. status bar / notch)
+      //  - Landscape: does not subtract mediaData.padding.top/bottom (home indicator auto-hides)
+      final isPortrait = size.height > size.width;
+      if (isPortrait) {
+        // In portrait mode, subtract the top safe-area padding (e.g. status bar / notch)
+        // so the remote image is not truncated, while keeping the bottom inset to avoid
+        // introducing unnecessary blank space around the canvas.
+        //
+        // iOS -> Android, portrait, adjust mode:
+        // h = h (no padding subtracted): top and bottom are truncated
+        //   https://github.com/user-attachments/assets/30ed4559-c27e-432b-847f-8fec23c9f998
+        // h = h - top - bottom: extra blank spaces appear
+        //   https://github.com/user-attachments/assets/12a98817-3b4e-43aa-be0f-4b03cf364b7e
+        // h = h - top (current): works fine
+        //   https://github.com/user-attachments/assets/95f047f2-7f47-4a36-8113-5023989a0c81
+        h = h - mediaData.padding.top;
+      }
+    }""",
+         """    if (isMobile) {
+      // chuanyue v15: full-screen immersive canvas (resizeToAvoidBottomInset:false, no canvas SafeArea).
+      // Do not subtract viewInsets.bottom or system bar padding so opening IME never shifts or rescales the canvas.
+    }"""),
+    ], src)
+
+    # 7) 放行 Android 系统返回键（避免 RawKeyFocusScope 吞掉 LogicalKeyboardKey.goBack）
+    edit("flutter/lib/common/widgets/remote_input.dart", [
+        ("""            onKeyEvent: useRawKeyEvents
+                ? null
+                : (FocusNode node, KeyEvent event) =>
+                    inputModel.handleKeyEvent(event),""",
+         """            onKeyEvent: useRawKeyEvents
+                ? null
+                : (FocusNode node, KeyEvent event) {
+                    if (isAndroid &&
+                        (event.logicalKey == LogicalKeyboardKey.goBack ||
+                            event.logicalKey == LogicalKeyboardKey.browserBack)) {
+                      return KeyEventResult.ignored;
+                    }
+                    return inputModel.handleKeyEvent(event);
+                  },"""),
+    ], src)
+
+
+# ---------------- v10 极简流畅核心补丁（原生 UDP/IPv6 打洞 + VP8 多线程 30fps） ----------------
+def apply_v10_performance_clean(src: Path):
+    # 1) 修复自建服默认关闭 UDP/IPv6 打洞的问题（src/common.rs:1357-1365）
+    # 当未手动设置时，允许原生 UDP / IPv6 P2P 打洞；WebRTC 保持默认不开启以免握手异常
+    edit("src/common.rs", [
+        ("""    if key == keys::OPTION_ENABLE_UDP_PUNCH
+        || key == keys::OPTION_ENABLE_IPV6_PUNCH
+        || key == keys::OPTION_ENABLE_WEBRTC
+    {
+        if v.is_empty() {
+            if !is_public(&Config::get_rendezvous_server()) {
+                return "N".to_owned();
+            }
+        }
+    }""",
+         """    if key == keys::OPTION_ENABLE_UDP_PUNCH
+        || key == keys::OPTION_ENABLE_IPV6_PUNCH
+        || key == keys::OPTION_ENABLE_WEBRTC
+    {
+        if v.is_empty() {
+            return "Y".to_owned();
+        }
+    }"""),
+    ], src)
+
+    # 2) direct_server 默认启用 21118 同局域网直连监听（仅显式设 direct-server=N 时关闭）
+    edit("src/rendezvous_mediator.rs", [
+        ("""        let disabled = !option2bool(
+            OPTION_DIRECT_SERVER,
+            &Config::get_option(OPTION_DIRECT_SERVER),
+        ) || option2bool("stop-service", &Config::get_option("stop-service"));""",
+         """        let direct_opt = Config::get_option(OPTION_DIRECT_SERVER);
+        let disabled = (!direct_opt.is_empty()
+            && !option2bool(OPTION_DIRECT_SERVER, &direct_opt))
+            || option2bool("stop-service", &Config::get_option("stop-service"));"""),
+    ], src)
+
+    # 3) VP8 软编在 Windows 上启用多线程并适度下调主动丢帧阈值（libs/scrap/src/common/vpxcodec.rs）
+    edit("libs/scrap/src/common/vpxcodec.rs", [
+        ("""                c.rc_dropframe_thresh = 25;
+                c.g_threads = codec_thread_num(64) as _;""",
+         """                c.rc_dropframe_thresh = 20;
+                #[cfg(windows)]
+                {
+                    let auto_t = codec_thread_num(64);
+                    let cpus = std::thread::available_parallelism()
+                        .map(|n| n.get())
+                        .unwrap_or(2);
+                    let target = if cpus >= 8 {
+                        auto_t.max(4)
+                    } else if cpus >= 4 {
+                        auto_t.max(2)
+                    } else {
+                        auto_t
+                    };
+                    c.g_threads = target.min(8) as _;
+                }
+                #[cfg(not(windows))]
+                {
+                    c.g_threads = codec_thread_num(64) as _;
+                }"""),
+    ], src)
+
+
+# ---------------- v11 参考 PiuLink 核心流畅引擎补丁 ----------------
+def apply_v11_piulink_engine(src: Path):
+    """川岳远程 v11：把 PiuLink 最核心的流畅引擎思路接入 RustDesk 1.5.3：
+    1. 参考 PiuLink media_udp.rs：直连 UDP socket 申请 4MB 收发缓冲（2MB/1MB 自动降级）防关键帧内核丢包
+    2. 参考 PiuLink ultrafast+zerolatency：收紧 VBV 缓冲（400/500/600ms）、VP8 CPUUSED=14、
+       开启多核并行 token 分区（TOKEN_PARTITIONS）、办公静态宏块跳过（STATIC_THRESHOLD=100）并打启动参数日志
+    3. 消除控制端 fps_control() 误杀帧率：放宽降帧触发与折减比例，设保底帧率，避免 55s 内跌到 18fps
+    4. 提升被控端 VideoQoS 启动帧率（24fps）与最低自动帧率（10fps）
+    5. 一次性自动迁移旧版遗留 Low 画质与强制 vp8 锁定，确保现有设备升级即生效且不覆盖后续手动设置
+    """
+    # 1) 4MB UDP 媒体收发缓冲（libs/hbb_common/src/socket_client.rs，使用 socket2 0.3 API 与 udp.rs 一致）
+    edit("libs/hbb_common/src/socket_client.rs", [
+        ("""#[inline]
+pub async fn new_direct_udp_for(target: &str) -> ResultType<(Arc<UdpSocket>, SocketAddr)> {
+    let peer_addr = test_target(target).await?;
+    let local_addr = Config::get_any_listen_addr(peer_addr.is_ipv4());
+    let socket = UdpSocket::bind(local_addr).await?;
+    Ok((Arc::new(socket), peer_addr))
+}
+
+/// `new_direct_udp_for` on the resolver's preferred address, with no handshake to prove it and a
+/// second at most for the lookup: for the controller's NAT test, once per connection, where the
+/// proof cost a round trip right before the connection it then opens to the same host.
+#[inline]
+pub async fn new_direct_udp_for_unverified(
+    target: &str,
+) -> ResultType<(Arc<UdpSocket>, SocketAddr)> {
+    let peer_addr = super::timeout(1000, resolve_target(target)).await??;
+    let local_addr = Config::get_any_listen_addr(peer_addr.is_ipv4());
+    let socket = UdpSocket::bind(local_addr).await?;
+    Ok((Arc::new(socket), peer_addr))
+}""",
+         """async fn bind_direct_udp_media(local_addr: SocketAddr) -> ResultType<UdpSocket> {
+    let domain = if local_addr.is_ipv4() {
+        socket2::Domain::ipv4()
+    } else {
+        socket2::Domain::ipv6()
+    };
+    if let Ok(sock) = socket2::Socket::new(domain, socket2::Type::dgram(), None) {
+        if sock.set_nonblocking(true).is_ok() {
+            for sz in [4 * 1024 * 1024usize, 2 * 1024 * 1024, 1024 * 1024] {
+                if sock.set_recv_buffer_size(sz).is_ok() {
+                    break;
+                }
+            }
+            for sz in [4 * 1024 * 1024usize, 2 * 1024 * 1024, 1024 * 1024] {
+                if sock.set_send_buffer_size(sz).is_ok() {
+                    break;
+                }
+            }
+            if sock.bind(&local_addr.into()).is_ok() {
+                if let Ok(udp) = UdpSocket::from_std(sock.into_udp_socket()) {
+                    return Ok(udp);
+                }
+            }
+        }
+    }
+    Ok(UdpSocket::bind(local_addr).await?)
+}
+
+#[inline]
+pub async fn new_direct_udp_for(target: &str) -> ResultType<(Arc<UdpSocket>, SocketAddr)> {
+    let peer_addr = test_target(target).await?;
+    let local_addr = Config::get_any_listen_addr(peer_addr.is_ipv4());
+    let socket = bind_direct_udp_media(local_addr).await?;
+    Ok((Arc::new(socket), peer_addr))
+}
+
+/// `new_direct_udp_for` on the resolver's preferred address, with no handshake to prove it and a
+/// second at most for the lookup: for the controller's NAT test, once per connection, where the
+/// proof cost a round trip right before the connection it then opens to the same host.
+#[inline]
+pub async fn new_direct_udp_for_unverified(
+    target: &str,
+) -> ResultType<(Arc<UdpSocket>, SocketAddr)> {
+    let peer_addr = super::timeout(1000, resolve_target(target)).await??;
+    let local_addr = Config::get_any_listen_addr(peer_addr.is_ipv4());
+    let socket = bind_direct_udp_media(local_addr).await?;
+    Ok((Arc::new(socket), peer_addr))
+}"""),
+    ], src)
+
+    # 2) VP8 低延迟 VBV + 并行 token 分区 + CPUUSED=14 + 静态宏块阈值（libs/scrap/src/common/vpxcodec.rs）
+    edit("libs/scrap/src/common/vpxcodec.rs", [
+        ("""                c.rc_end_usage = vpx_rc_mode::VPX_CBR;""",
+         """                c.rc_end_usage = vpx_rc_mode::VPX_CBR;
+                // chuanyue v13: low-latency VBV window for software encode
+                c.rc_buf_initial_sz = 300;
+                c.rc_buf_optimal_sz = 450;
+                c.rc_buf_sz = 600;"""),
+        ("""                } else if config.codec == VpxVideoCodecId::VP8 {
+                    // https://github.com/webmproject/libvpx/blob/972149cafeb71d6f08df89e91a0130d6a38c4b15/vpx/vp8cx.h#L172
+                    // https://groups.google.com/a/webmproject.org/g/webm-discuss/c/DJhSrmfQ61M
+                    call_vpx!(vpx_codec_control_(&mut ctx, VP8E_SET_CPUUSED as _, 12,));
+                }""",
+         """                } else if config.codec == VpxVideoCodecId::VP8 {
+                    // chuanyue v13: faster realtime CPUUSED=14, multi-core token partitions & balanced static macroblock skip
+                    call_vpx!(vpx_codec_control_(&mut ctx, VP8E_SET_CPUUSED as _, 14 as c_int,));
+                    let token_parts: c_int = if c.g_threads >= 4 {
+                        2
+                    } else if c.g_threads >= 2 {
+                        1
+                    } else {
+                        0
+                    };
+                    call_vpx!(vpx_codec_control_(
+                        &mut ctx,
+                        VP8E_SET_TOKEN_PARTITIONS as _,
+                        token_parts,
+                    ));
+                    call_vpx!(vpx_codec_control_(
+                        &mut ctx,
+                        VP8E_SET_STATIC_THRESHOLD as _,
+                        50 as c_uint,
+                    ));
+                    log::info!(
+                        "[CY-PERF] VP8 encoder init: {}x{}, threads={}, token_parts={}, bitrate={}kbps",
+                        config.width,
+                        config.height,
+                        c.g_threads,
+                        token_parts,
+                        c.rc_target_bitrate
+                    );
+                }"""),
+    ], src)
+
+    # 3) 消除控制端 fps_control() 误杀帧率（src/client/io_loop.rs）
+    edit("src/client/io_loop.rs", [
+        ("""        let mut limited_fps = if direct {
+            min_decode_fps * 9 / 10 // 30 got 27
+        } else {
+            min_decode_fps * 4 / 5 // 30 got 24
+        };""",
+         """        let mut limited_fps = if direct {
+            (min_decode_fps * 95 / 100).max(1)
+        } else {
+            (min_decode_fps * 9 / 10).max(1)
+        };"""),
+        ("""            if len > 1 && last_auto_fps > limited_fps || len > std::cmp::max(1, decode_fps / 2) {
+                ctl.idle_counter = 0;
+                return Some(false);
+            }
+            if len <= 1 {
+                ctl.idle_counter += 1;
+                if ctl.idle_counter > 3 && last_auto_fps + 3 <= limited_fps {
+                    return Some(true);
+                }
+            }""",
+         """            if len > 2 && last_auto_fps > limited_fps || len > std::cmp::max(3, decode_fps / 2) {
+                ctl.idle_counter = 0;
+                return Some(false);
+            }
+            if len <= 2 {
+                ctl.idle_counter += 1;
+                if ctl.idle_counter > 2 && last_auto_fps + 2 <= limited_fps {
+                    return Some(true);
+                }
+            }"""),
+        ("""            let mut auto_fps = limited_fps;
+            if should_decrease && limited_fps < max_queue_len {
+                auto_fps = limited_fps / 2;
+            }
+            if auto_fps < 1 {
+                auto_fps = 1;
+            }""",
+         """            let mut auto_fps = limited_fps;
+            if should_decrease && limited_fps < max_queue_len {
+                auto_fps = (limited_fps * 3 / 4).max(1);
+            }
+            let floor_fps = std::cmp::min(custom_fps, std::cmp::min(min_decode_fps, 10)).max(6);
+            auto_fps = auto_fps.max(floor_fps);"""),
+        ("""                self.handler
+                    .set_connection_type(is_secured, direct, stream_type); // flutter -> connection_ready""",
+         """                log::info!(
+                    "[CY-CONN] peer={} transport={} direct={} secured={}",
+                    self.handler.get_id(),
+                    stream_type,
+                    direct,
+                    is_secured
+                );
+                self.handler
+                    .set_connection_type(is_secured, direct, stream_type); // flutter -> connection_ready"""),
+    ], src)
+
+    # 4) 调整被控端 VideoQoS 启动帧率（20fps）与平滑降帧下限（6fps），防 GT 1030 软编积压
+    edit("src/server/video_qos.rs", [
+        ("pub const INIT_FPS: u32 = 15;\nconst MIN_AUTO_FPS: u32 = 5;",
+         "pub const INIT_FPS: u32 = 20;\nconst MIN_AUTO_FPS: u32 = 6;"),
+    ], src)
+
+    # 5) 一次性迁移旧版遗留 Low 画质与强制 vp8 锁定（libs/hbb_common/src/config.rs）
+    edit("libs/hbb_common/src/config.rs", [
+        ("""                let mut config: PeerConfig = config;
+                let mut store = false;""",
+         """                let mut config: PeerConfig = config;
+                let mut store = false;
+                if config.options.get("chuanyue-v11-migrated").map(|s| s.as_str()) != Some("Y") {
+                    if config.image_quality == "low" {
+                        config.image_quality = "balanced".to_owned();
+                    }
+                    if config
+                        .options
+                        .get(keys::OPTION_CODEC_PREFERENCE)
+                        .map(|s| s.as_str())
+                        == Some("vp8")
+                    {
+                        config.options.remove(keys::OPTION_CODEC_PREFERENCE);
+                    }
+                    config
+                        .options
+                        .insert("chuanyue-v11-migrated".to_owned(), "Y".to_owned());
+                    store = true;
+                }"""),
+        ("""    pub fn load() -> UserDefaultConfig {
+        Config::load_::<UserDefaultConfig>("_default")
+    }""",
+         """    pub fn load() -> UserDefaultConfig {
+        let mut cfg = Config::load_::<UserDefaultConfig>("_default");
+        static CHUANYUE_V11_DEFAULT_MIGRATED: std::sync::atomic::AtomicBool =
+            std::sync::atomic::AtomicBool::new(false);
+        if !CHUANYUE_V11_DEFAULT_MIGRATED.swap(true, std::sync::atomic::Ordering::Relaxed)
+            && cfg.options.get("chuanyue-v11-migrated").map(|s| s.as_str()) != Some("Y")
+        {
+            if cfg.options.get(keys::OPTION_IMAGE_QUALITY).map(|s| s.as_str()) == Some("low") {
+                cfg.options
+                    .insert(keys::OPTION_IMAGE_QUALITY.to_owned(), "balanced".to_owned());
+            }
+            if cfg.options.get(keys::OPTION_CODEC_PREFERENCE).map(|s| s.as_str()) == Some("vp8") {
+                cfg.options.remove(keys::OPTION_CODEC_PREFERENCE);
+            }
+            cfg.options
+                .insert("chuanyue-v11-migrated".to_owned(), "Y".to_owned());
+            cfg.store();
+        }
+        cfg
+    }"""),
+    ], src)
+
+
+# ---------------- v13 真直连双引擎（解除 TCP NAT 对 UDP 误判 + 国内 STUN WebRTC ICE + EasyTier 真 P2P 竞速 + 消除无效 encode fail 报错） ----------------
+def apply_v13_direct_and_encoder(src: Path, host: str):
+    # 1) 替换 DEFAULT_ICE_SERVERS 为国内可达 STUN 节点（优先自建 STUN，移除大陆不可达 google STUN）
+    edit("libs/hbb_common/src/webrtc.rs", [
+        ("""static DEFAULT_ICE_SERVERS: [&str; 4] = [
+    "stun:stun.cloudflare.com:3478",
+    "stun:stun.l.google.com:19302",
+    "stun:stun.antisip.com:3478",
+    "stun:stun.nextcloud.com:443",
+];""",
+         f"""static DEFAULT_ICE_SERVERS: [&str; 4] = [
+    "stun:{rust_escape(host)}:3478",
+    "stun:stun.miwifi.com:3478",
+    "stun:stun.chat.bilibili.com:3478",
+    "stun:stun.cloudflare.com:3478",
+];"""),
+    ], src)
+
+    # 2) src/rendezvous_mediator.rs：将 TCP NAT 与 UDP 打洞彻底解耦，防止 TCP SYMMETRIC 一票否决 UDP/KCP
+    edit("src/rendezvous_mediator.rs", [
+        ("""        let relay_v4 = ph.nat_type.enum_value() == Ok(NatType::SYMMETRIC)
+            || Config::get_nat_type() == NatType::SYMMETRIC as i32
+            || relay
+            || (config::is_disable_tcp_listen() && ph.udp_port <= 0);
+        let punch_udp = !relay_v4 && ph.udp_port > 0;
+        let punch_tcp = !relay_v4 && ph.udp_port <= 0 && ph.webrtc_sdp_offer.is_empty();""",
+         """        // chuanyue v13: decouple TCP NAT SYMMETRIC classification from UDP/KCP punch eligibility
+        let tcp_sym = ph.nat_type.enum_value() == Ok(NatType::SYMMETRIC)
+            || Config::get_nat_type() == NatType::SYMMETRIC as i32;
+        let punch_udp = !relay && ph.udp_port > 0;
+        let punch_tcp = !relay
+            && !tcp_sym
+            && ph.udp_port <= 0
+            && ph.webrtc_sdp_offer.is_empty()
+            && !config::is_disable_tcp_listen();
+        let relay_v4 = relay || (!punch_udp && !punch_tcp);
+        log::info!(
+            "[CY-PUNCH] from={peer_addr} ph_nat={:?} local_nat={} udp_port={} webrtc={} punch_udp={} punch_tcp={} relay_v4={}",
+            ph.nat_type.enum_value(),
+            Config::get_nat_type(),
+            ph.udp_port,
+            !ph.webrtc_sdp_offer.is_empty(),
+            punch_udp,
+            punch_tcp,
+            relay_v4
+        );"""),
+    ], src)
+
+    # 3) src/server/video_service.rs：libvpx 码控主动丢帧 VpxNoOutput 不再记为 ERROR 刷屏
+    edit("src/server/video_service.rs", [
+        ("""        Err(e) => {
+            vpx_no_output = e.is::<scrap::VpxNoOutput>();
+            *encode_fail_counter += 1;
+            // Encoding errors are not frequent except on Android
+            if !cfg!(target_os = "android") {
+                log::error!("encode fail: {e:?}, times: {}", *encode_fail_counter,);
+            }""",
+         """        Err(e) => {
+            vpx_no_output = e.is::<scrap::VpxNoOutput>();
+            if vpx_no_output {
+                log::debug!("[CY-PERF] vpx rate-control frame drop (no output)");
+            } else {
+                *encode_fail_counter += 1;
+                // Encoding errors are not frequent except on Android
+                if !cfg!(target_os = "android") {
+                    log::error!("encode fail: {e:?}, times: {}", *encode_fail_counter,);
+                }
+            }"""),
+    ], src)
+
+    # 4) src/client.rs：Windows 一体化内置 EasyTier 真 P2P 竞速候选（仅验证 easytier-cli peer == p2p 时启用，绝不把 relay 伪装成直连）
+    edit("src/client.rs", [
+        ("""impl Client {""",
+         """#[cfg(windows)]
+fn chuanyue_verified_easytier_p2p_map() -> HashMap<String, String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    static CACHE: std::sync::OnceLock<
+        Mutex<Option<(std::time::Instant, HashMap<String, String>)>>,
+    > = std::sync::OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cache.lock() {
+        if let Some((ts, ref cached)) = *guard {
+            if ts.elapsed().as_secs() < 5 {
+                return cached.clone();
+            }
+        }
+    }
+
+    let base = std::path::Path::new("C:/Program Files/ChuanyueEasyTier");
+    let peers_path = base.join("easytier_peers.json");
+    let cli_path = base.join("easytier-cli.exe");
+    let mut verified: HashMap<String, String> = HashMap::new();
+    if peers_path.exists() && cli_path.exists() {
+        if let Ok(raw) = std::fs::read_to_string(&peers_path) {
+            if let Ok(peer_map) = serde_json::from_str::<HashMap<String, String>>(&raw) {
+                if !peer_map.is_empty() {
+                    if let Ok(out) = std::process::Command::new(&cli_path)
+                        .arg("peer")
+                        .creation_flags(CREATE_NO_WINDOW)
+                        .output()
+                    {
+                        if out.status.success() {
+                            let stdout = String::from_utf8_lossy(&out.stdout);
+                            let mut p2p_ips: std::collections::HashSet<String> =
+                                std::collections::HashSet::new();
+                            for line in stdout.lines() {
+                                if !line.starts_with('|') {
+                                    continue;
+                                }
+                                let cols: Vec<&str> = line
+                                    .split('|')
+                                    .map(|s| s.trim())
+                                    .filter(|s| !s.is_empty())
+                                    .collect();
+                                if cols.len() >= 3 && cols[2].eq_ignore_ascii_case("p2p") {
+                                    if let Some(ip) = cols[0].split('/').next() {
+                                        p2p_ips.insert(ip.trim().to_owned());
+                                    }
+                                }
+                            }
+                            for (rd_id, vip) in peer_map {
+                                let clean_ip = vip.split('/').next().unwrap_or("").trim();
+                                if !clean_ip.is_empty() && p2p_ips.contains(clean_ip) {
+                                    verified.insert(rd_id, clean_ip.to_owned());
+                                } else if !clean_ip.is_empty() {
+                                    log::debug!("[CY-ET] skip non-p2p peer={} vip={}", rd_id, clean_ip);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((std::time::Instant::now(), verified.clone()));
+    }
+    verified
+}
+
+async fn chuanyue_lookup_easytier_p2p_addr(peer_id: &str) -> Option<String> {
+    #[cfg(windows)]
+    {
+        let pid = peer_id.to_owned();
+        if let Ok(Ok(Some(ip))) = timeout(
+            1500,
+            hbb_common::tokio::task::spawn_blocking(move || {
+                chuanyue_verified_easytier_p2p_map().get(&pid).cloned()
+            }),
+        )
+        .await
+        {
+            return Some(check_port(&ip, RELAY_PORT + 1));
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = peer_id;
+    None
+}
+
+impl Client {"""),
+        ("""                        // Keep the adopted offerer in a guard that stays armed across the race AND""",
+         """                        if !interface.is_force_relay() {
+                            if let Some(et_addr) = chuanyue_lookup_easytier_p2p_addr(&peer).await {
+                                log::info!("[CY-ET] racing verified EasyTier P2P direct candidate: {}", et_addr);
+                                connect_futures.push(
+                                    async move {
+                                        let conn = connect_tcp_local(et_addr, None, 1500).await?;
+                                        Ok((conn, None, "EasyTier-P2P", true))
+                                    }
+                                    .boxed(),
+                                );
+                            }
+                        }
+                        // Keep the adopted offerer in a guard that stays armed across the race AND"""),
+        ("""        // Race a clone of the offerer; the guard retains its own clone so a losing/cancelled race""",
+         """        if !interface.is_force_relay() {
+            if let Some(et_addr) = chuanyue_lookup_easytier_p2p_addr(peer_id).await {
+                log::info!("[CY-ET] racing verified EasyTier P2P direct candidate: {}", et_addr);
+                direct_futures.push(
+                    async move {
+                        let conn = connect_tcp_local(et_addr, None, 1500).await?;
+                        Ok((conn, None, "EasyTier-P2P", true))
+                    }
+                    .boxed(),
+                );
+            }
+        }
+        // Race a clone of the offerer; the guard retains its own clone so a losing/cancelled race"""),
+    ], src)
+
+
+# ---------------- 图标 ----------------
+def load_icon(p):
+    from PIL import Image
+    im = Image.open(p).convert("RGBA")
+    if im.size[0] != im.size[1]:
+        s = max(im.size)
+        bg = im.getpixel((2, 2))
+        sq = Image.new("RGBA", (s, s), bg)
+        sq.paste(im, ((s - im.size[0]) // 2, (s - im.size[1]) // 2))
+        im = sq
+    return im
+
+
+def rs(im, n):
+    from PIL import Image
+    return im.resize((n, n), Image.LANCZOS)
+
+
+def save_png(im, path, src, mode=None):
+    p = src / path
+    p.parent.mkdir(parents=True, exist_ok=True)
+    (im.convert(mode) if mode else im).save(p, optimize=True)
+    changed.append(path)
+
+
+def save_ico(big, small, sizes, path, src, small_max=48):
+    p = src / path
+    p.parent.mkdir(parents=True, exist_ok=True)
+    frames = [rs(small if n <= small_max else big, n) for n in sizes]
+    frames[-1].save(p, format="ICO", sizes=[(n, n) for n in sizes], append_images=frames[:-1])
+    changed.append(path)
+
+
+def glyph_alpha(small, n, frac):
+    """从简化图标抠出白色「川岳」做透明底白字（Android 自适应前景 / 通知栏小图标）。"""
+    import numpy as np
+    from PIL import Image
+    a = np.asarray(small.convert("RGB")).astype(float)
+    alpha = np.clip((a.min(axis=2) - 60) / (230 - 60), 0, 1)
+    ys, xs = np.where(alpha > 0.05)
+    g = Image.fromarray((alpha * 255).astype("uint8"), "L").crop(
+        (xs.min(), ys.min(), xs.max() + 1, ys.max() + 1)
+    )
+    box = int(n * frac)
+    sc = box / max(g.size)
+    g = g.resize((max(1, round(g.size[0] * sc)), max(1, round(g.size[1] * sc))), Image.LANCZOS)
+    L = Image.new("L", (n, n), 0)
+    L.paste(g, ((n - g.size[0]) // 2, (n - g.size[1]) // 2))
+    out = Image.new("RGBA", (n, n), (255, 255, 255, 0))
+    out.putalpha(L)
+    return out
+
+
+def circle(im):
+    from PIL import Image, ImageDraw
+    n = im.size[0]
+    m = Image.new("L", (n * 4, n * 4), 0)
+    ImageDraw.Draw(m).ellipse((0, 0, n * 4 - 1, n * 4 - 1), fill=255)
+    out = im.copy()
+    out.putalpha(m.resize((n, n), Image.LANCZOS))
+    return out
+
+
+def apply_icons(src, big, small):
+    from PIL import Image
+    bg = big.convert("RGB").getpixel((3, 3))
+    # Windows / 通用
+    save_png(rs(big, 1024), "res/icon.png", src)
+    save_png(rs(small, 32), "res/32x32.png", src)
+    save_png(rs(big, 64), "res/64x64.png", src)
+    save_png(rs(big, 128), "res/128x128.png", src)
+    save_png(rs(big, 256), "res/128x128@2x.png", src)
+    save_ico(big, small, [16, 24, 32, 48, 64, 128, 256], "res/icon.ico", src)
+    save_ico(big, small, [16, 20, 24, 32], "res/tray-icon.ico", src)
+    save_ico(big, small, [16, 24, 32, 48, 64, 128, 256], "flutter/windows/runner/resources/app_icon.ico", src)
+    # Flutter 程序内
+    save_png(rs(small, 512), "flutter/assets/icon.png", src)
+    save_ico(big, small, [16, 24, 32, 48, 64, 128, 256], "flutter/assets/icon.ico", src)
+    buf = io.BytesIO()
+    rs(small, 256).convert("RGB").save(buf, "PNG")
+    svg = (
+        '<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" '
+        'viewBox="0 0 256 256" width="256" height="256"><image width="256" height="256" '
+        f'xlink:href="data:image/png;base64,{base64.b64encode(buf.getvalue()).decode()}"/></svg>\n'
+    )
+    (src / "flutter/assets/icon.svg").write_text(svg, encoding="utf-8")
+    changed.append("flutter/assets/icon.svg")
+
+    # Android
+    R = "flutter/android/app/src/main/res"
+    dens = {"mdpi": 1, "hdpi": 1.5, "xhdpi": 2, "xxhdpi": 3, "xxxhdpi": 4}
+    for d, k in dens.items():
+        n = int(48 * k)
+        legacy = small if n <= 96 else big
+        save_png(rs(legacy, n), f"{R}/mipmap-{d}/ic_launcher.png", src)
+        rnd = Image.new("RGBA", (n, n), tuple(bg[:3]) + (255,))
+        rnd.alpha_composite(glyph_alpha(small, n, 0.66))
+        save_png(circle(rnd), f"{R}/mipmap-{d}/ic_launcher_round.png", src)
+        save_png(glyph_alpha(small, int(108 * k), 0.56), f"{R}/mipmap-{d}/ic_launcher_foreground.png", src)
+        save_png(glyph_alpha(small, int(24 * k), 0.92).convert("LA"), f"{R}/mipmap-{d}/ic_stat_logo.png", src)
+
+    p = src / f"{R}/values/ic_launcher_background.xml"
+    t = p.read_text(encoding="utf-8")
+    t2 = re.sub(
+        r'(<color name="ic_launcher_background">)#[0-9a-fA-F]{6,8}(</color>)',
+        r"\g<1>#%02X%02X%02X\g<2>" % bg[:3],
+        t,
+    )
+    if t2 != t:
+        p.write_text(t2, encoding="utf-8")
+        changed.append(f"{R}/values/ic_launcher_background.xml")
+    return bg
+
+
+def _is_ipv4(val: str) -> bool:
+    return bool(re.fullmatch(r"\d{1,3}(?:\.\d{1,3}){3}", val.strip()))
+
+
+def apply_v14_domain_migration(src: Path, host: str, legacy_hosts=None):
+    """v14/v16 域名与中继迁移：参数化清理历史域名与品牌默认 relay-server（由 Secrets 传入）。"""
+    if not host:
+        return
+    h = rust_escape(host)
+    legacy_list = []
+    for item in (legacy_hosts or []):
+        s = item.strip()
+        if s and s not in legacy_list:
+            legacy_list.append(s)
+
+    legacy_domains = [d for d in legacy_list if d != host and not _is_ipv4(d)]
+    relay_targets = []
+    for item in [host] + legacy_list:
+        ep = f"{item}:21117"
+        if ep not in relay_targets:
+            relay_targets.append(ep)
+
+    domain_blocks = []
+    for d in legacy_domains:
+        de = rust_escape(d)
+        domain_blocks.append(
+            f"""        if config.rendezvous_server.contains("{de}") {{
+            config.rendezvous_server = config.rendezvous_server.replace("{de}", "{h}");
+            store = true;
+        }}
+        for (_, v) in config.options.iter_mut() {{
+            if v.contains("{de}") {{
+                *v = v.replace("{de}", "{h}");
+                store = true;
+            }}
+        }}"""
+        )
+    domain_code = "\n".join(domain_blocks)
+    relay_cond = " || ".join(f'rv == "{rust_escape(ep)}"' for ep in relay_targets)
+    relay_block = f"""        // chuanyue v16: one-time clear legacy hardcoded brand relay-server so clients follow hbbs -r
+        if config.options.get("chuanyue-v16-relay-migrated").map(|s| s.as_str()) != Some("Y") {{
+            if let Some(rv) = config.options.get("relay-server").map(|s| s.trim().to_owned()) {{
+                if {relay_cond} {{
+                    config.options.remove("relay-server");
+                    store = true;
+                }}
+            }}
+            config
+                .options
+                .insert("chuanyue-v16-relay-migrated".to_owned(), "Y".to_owned());
+            store = true;
+        }}"""
+    extra = "\n".join(part for part in (domain_code, relay_block) if part)
+    edit("libs/hbb_common/src/config.rs", [
+        ("""    fn load() -> Config2 {
+        let mut config = Config::load_::<Config2>("2");
+        let mut store = false;""",
+         f"""    fn load() -> Config2 {{
+        let mut config = Config::load_::<Config2>("2");
+        let mut store = false;
+{extra}"""),
+    ], src)
+
+
+def apply_v16_reconnect_and_punch(src: Path):
+    """v16：修复重连卡死、精准解除强制中继锁定、补齐主控端诊断日志与 UDP 等待下限保护。"""
+    # 1) src/ui_session_interface.rs：保持普通 reconnect 语义，新增 prepare_retry_direct 显式解除强制中继
+    edit("src/ui_session_interface.rs", [
+        ("""        if self.thread.lock().unwrap().is_some() {
+            match connection_round_state_lock.state {
+                ConnectionState::Connecting => return,
+                ConnectionState::Connected => self.send(Data::Close),
+                ConnectionState::Disconnected => {}
+            }
+        }
+        let round = connection_round_state_lock.new_round();
+        drop(connection_round_state_lock);""",
+         """        if self.thread.lock().unwrap().is_some() {
+            match connection_round_state_lock.state {
+                ConnectionState::Connecting => {
+                    log::info!("[CY-RECONNECT] skipped reason=connecting");
+                    return;
+                }
+                ConnectionState::Connected => self.send(Data::Close),
+                ConnectionState::Disconnected => {}
+            }
+        }
+        let round = connection_round_state_lock.new_round();
+        drop(connection_round_state_lock);
+        log::info!("[CY-RECONNECT] accepted round={} force_relay={}", round, force_relay);"""),
+        ("""        *lock = Some(std::thread::spawn(move || {
+            io_loop(cloned, round);
+        }));
+    }
+
+    #[cfg(not(feature = "flutter"))]""",
+         """        *lock = Some(std::thread::spawn(move || {
+            io_loop(cloned, round);
+        }));
+    }
+
+    pub fn prepare_retry_direct(&self) -> String {
+        if hbb_common::config::use_ws() {
+            log::info!("[CY-RECONNECT] retry_direct blocked reason=ws");
+            return "ws".to_owned();
+        }
+        if Config::is_proxy() {
+            log::info!("[CY-RECONNECT] retry_direct blocked reason=proxy");
+            return "proxy".to_owned();
+        }
+        {
+            let state_lock = self.connection_round_state.lock().unwrap();
+            if self.thread.lock().unwrap().is_some()
+                && state_lock.state == ConnectionState::Connecting
+            {
+                log::info!("[CY-RECONNECT] retry_direct blocked reason=connecting");
+                return "connecting".to_owned();
+            }
+        }
+        let mut lc = self.lc.write().unwrap();
+        let mut cfg = lc.load_config();
+        let had_saved = cfg.options.remove("force-always-relay").is_some();
+        if had_saved {
+            lc.save_config(cfg);
+        }
+        lc.peer_relay = false;
+        lc.policy_relay = Config::is_proxy();
+        lc.force_relay = lc.policy_relay || hbb_common::config::use_ws();
+        log::info!(
+            "[CY-RECONNECT] retry_direct prepared peer={} had_saved_relay={} policy_relay={} force_relay={}",
+            lc.get_id(),
+            had_saved,
+            lc.policy_relay,
+            lc.force_relay
+        );
+        if had_saved {
+            "ok_cleared".to_owned()
+        } else {
+            "ok".to_owned()
+        }
+    }
+
+    #[cfg(not(feature = "flutter"))]"""),
+    ], src)
+
+    # 2) src/flutter_ffi.rs：暴露 session_prepare_retry_direct 给 Flutter
+    edit("src/flutter_ffi.rs", [
+        ("""pub fn session_reconnect(session_id: SessionID, force_relay: bool) {
+    if let Some(session) = sessions::get_session_by_session_id(&session_id) {
+        session.reconnect(force_relay);
+    }
+    session_on_waiting_for_image_dialog_show(session_id);
+}""",
+         """pub fn session_reconnect(session_id: SessionID, force_relay: bool) {
+    if let Some(session) = sessions::get_session_by_session_id(&session_id) {
+        session.reconnect(force_relay);
+    }
+    session_on_waiting_for_image_dialog_show(session_id);
+}
+
+pub fn session_prepare_retry_direct(session_id: SessionID) -> String {
+    if let Some(session) = sessions::get_session_by_session_id(&session_id) {
+        return session.prepare_retry_direct();
+    }
+    "not_found".to_owned()
+}"""),
+    ], src)
+
+    # 3) src/client.rs：udp_nat_wait 下限保护（200ms）+ 主控端策略诊断日志
+    edit("src/client.rs", [
+        ("""            let udp_nat_wait = if rtt < Self::TCP_RTT_PLAUSIBLE_MIN {
+                Self::UDP_NAT_TEST_GRACE
+            } else {
+                rtt / 2
+            };""",
+         """            // chuanyue v16: floor udp_nat_wait at 200ms so mid-latency WAN links do not prematurely send udp_port=0
+            let udp_nat_wait = if rtt < Self::TCP_RTT_PLAUSIBLE_MIN {
+                Self::UDP_NAT_TEST_GRACE
+            } else {
+                (rtt / 2).max(Duration::from_millis(200))
+            };"""),
+        ("""        msg_out.set_punch_hole_request(PunchHoleRequest {""",
+         """        log::info!(
+            "[CY-POLICY] peer={} detected_nat={} reported_nat={:?} force_relay={} policy_relay={} proxy={} ws={} udp_port={} ipv6={} webrtc={} punch_type={}",
+            peer,
+            my_nat_type,
+            nat_type,
+            interface.is_force_relay(),
+            interface.is_policy_relay(),
+            Config::is_proxy(),
+            use_ws(),
+            udp_nat_port,
+            ipv6.1.is_some(),
+            !webrtc_sdp_offer.is_empty(),
+            punch_type
+        );
+        msg_out.set_punch_hole_request(PunchHoleRequest {"""),
+    ], src)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--src", required=True, help="RustDesk 官方源码根目录")
+    ap.add_argument("--icon", required=True, help="主图标 PNG")
+    ap.add_argument("--icon-small", help="小尺寸简化图标 PNG")
+    ap.add_argument("--host", default=os.environ.get("CHUANYUE_SERVER_HOST", DEFAULT_HOST),
+                    help="ID 服务器域名或 IP（必填，读 CHUANYUE_SERVER_HOST）")
+    ap.add_argument("--legacy-hosts", default=os.environ.get("CHUANYUE_LEGACY_HOSTS", ""),
+                    help="可选：逗号分隔的历史域名或旧 IP（用于绕过代理与自动迁移）")
+    ap.add_argument("--relay", default=os.environ.get("CHUANYUE_RELAY_SERVER", ""),
+                    help="中继服务器（默认留空，自动跟随 hbbs -r 下发）")
+    ap.add_argument("--api-server", default=os.environ.get("CHUANYUE_API_SERVER", ""),
+                    help="API 服务器 URL，默认 https://<host>；传 NONE 关闭")
+    ap.add_argument("--key", default=os.environ.get("CHUANYUE_PUB_KEY", ""),
+                    help="服务端公钥 Ed25519 pubkey，建议通过环境变量 CHUANYUE_PUB_KEY 传入")
+    ap.add_argument("--preview-dir", help="导出预览图标目录")
+    ap.add_argument("--skip-icons", action="store_true", help="仅测试文本补丁，跳过图标生成")
+    ap.add_argument(
+        "--build-num",
+        type=int,
+        default=int(os.environ.get("CHUANYUE_BUILD_NUM", str(CHUANYUE_BUILD))),
+        help=f"川岳递增内部版本号（默认 {CHUANYUE_BUILD}，生成 pubspec version {UPSTREAM_BASE_VERSION}-vN+{UPSTREAM_PUBSPEC_BUILD}+N）",
+    )
+    ap.add_argument(
+        "--android-controller-only",
+        action="store_true",
+        default=os.environ.get("CHUANYUE_ANDROID_CONTROLLER_ONLY", "").strip().lower() in ("1", "true", "yes", "y"),
+        help="Android 纯控制端精简版：移除无障碍/录屏/悬浮窗/开机自启权限与服务，防止手机反诈拦截",
+    )
+    a = ap.parse_args()
+
+    host = a.host.strip()
+    legacy_hosts = [x.strip() for x in a.legacy_hosts.split(",") if x.strip()]
+    relay = a.relay.strip()
+    api_server = a.api_server.strip() or f"https://{host}"
+    pub_key = a.key.strip()
+
+    if not host:
+        sys.exit("[失败] 必须指定 --host 或设置环境变量 CHUANYUE_SERVER_HOST")
+    if not pub_key or pub_key.startswith("<"):
+        sys.exit("[失败] 必须通过 --key 或环境变量 CHUANYUE_PUB_KEY 传入真实服务端公钥（不要写死占位符）")
+
+    src = Path(a.src).resolve()
+    if not (src / "libs/hbb_common/src/config.rs").exists():
+        sys.exit("[失败] 源码目录里没有 libs/hbb_common（克隆时要带 --recurse-submodules）")
+
+    text_changes(src, host, relay, api_server, pub_key, android_controller_only=a.android_controller_only)
+    apply_v4_optimizations(src)
+    apply_v5_optimizations(src, host, api_server, build_num=a.build_num, legacy_hosts=legacy_hosts)
+    apply_v8_ui_overhaul(src, android_controller_only=a.android_controller_only)
+    apply_v10_performance_clean(src)
+    apply_v11_piulink_engine(src)
+    apply_v13_direct_and_encoder(src, host)
+    apply_v14_domain_migration(src, host, legacy_hosts=legacy_hosts)
+    apply_v16_reconnect_and_punch(src)
+    if a.android_controller_only:
+        apply_android_controller_only(src)
+
+    bg = (0, 80, 143)
+    if not a.skip_icons:
+        big = load_icon(a.icon)
+        small = load_icon(a.icon_small) if a.icon_small else big
+        bg = apply_icons(src, big, small)
+        if a.preview_dir:
+            Path(a.preview_dir).mkdir(parents=True, exist_ok=True)
+            rs(big, 256).save(f"{a.preview_dir}/preview-256.png")
+            rs(small, 32).save(f"{a.preview_dir}/preview-32.png")
+
+    api_desc = "已关闭" if api_server.upper() == "NONE" else api_server
+    mode_desc = "Android纯控制端(已移除无障碍/录屏/悬浮窗/开机自启)" if a.android_controller_only else "完整版"
+    print(
+        f"完成：改动 {len(set(changed))} 个文件 | 模式={mode_desc} | "
+        f"ID={host} | Relay={relay or '(dynamic via hbbs -r)'} | API={api_desc} | "
+        f"默认预设: quality={DEFAULT_IMAGE_QUALITY}, codec={DEFAULT_CODEC_PREF}, fps={DEFAULT_CUSTOM_FPS}, udp-punch=Y, direct=Y | "
+        f"自适应图标背景色 #{bg[0]:02X}{bg[1]:02X}{bg[2]:02X}"
+    )
+
+
+if __name__ == "__main__":
+    main()

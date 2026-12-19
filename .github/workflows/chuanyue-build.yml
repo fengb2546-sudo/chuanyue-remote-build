@@ -1,0 +1,529 @@
+# 川岳远程 v16（RustDesk 1.5.3 修复重连卡死 + 显式解除强制中继锁定 + UDP 等待下限保护 + 动态中继跟随 hbbs -r + 主控端诊断日志 + v15 手机输入法零移位）编译：Windows x64 + Android arm64
+# 相比 v2 的改动：
+#   1. 服务端域名与公钥改为通过 GitHub Secrets 传入（CHUANYUE_SERVER_HOST / CHUANYUE_PUB_KEY），仓库内不存敏感常量
+#   2. 内置 api-server、enable-udp-punch=Y、direct-server=Y、4MB UDP 缓冲及自动硬编/并行 VP8 30fps 预设
+#
+# 需在仓库 Settings -> Secrets and variables -> Actions 中新增：
+#   - CHUANYUE_PUB_KEY       （必填，服务端 Ed25519 公钥内容）
+#   - CHUANYUE_SERVER_HOST   （必填，ID/API 服务器域名）
+#   - CHUANYUE_LEGACY_HOSTS  （可选，历史域名/IP 列表，逗号分隔）
+#   - CHUANYUE_OFFICE_VIP    （可选，RDP 虚拟 IP，注入 setup-easytier.ps1）
+#   - CHUANYUE_LAN_CIDRS     （可选，内网网段 CSV，注入 setup-easytier.ps1）
+#   - ANDROID_KEYSTORE_BASE64 / ANDROID_KEYSTORE_PASSWORD / ANDROID_KEY_ALIAS（沿用原安卓固定签名）
+name: chuanyue-build
+
+on:
+  workflow_dispatch:
+    inputs:
+      upstream_tag:
+        description: "RustDesk 官方 tag"
+        default: "1.5.3"
+        required: true
+      server_host:
+        description: "ID/API 域名或 IP（留空则读 Secrets.CHUANYUE_SERVER_HOST）"
+        default: ""
+        required: false
+      api_server:
+        description: "API 服务器 URL（留空默认 https://<host>；填 NONE 关闭 API）"
+        default: ""
+        required: false
+      build_windows:
+        description: "编译 Windows x64"
+        type: boolean
+        default: true
+      build_android:
+        description: "编译 Android arm64"
+        type: boolean
+        default: true
+      android_controller_only:
+        description: "Android 纯控制端精简版（移除无障碍/录屏/悬浮窗/开机自启权限，避免国产手机反诈拦截）"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+env:
+  UPSTREAM_REPO: rustdesk/rustdesk
+  UPSTREAM_TAG: ${{ inputs.upstream_tag }}
+  APP_NAME: ChuanyueRemote
+  # 与官方 flutter-build.yml @1.5.3 一致
+  SCITER_RUST_VERSION: "1.75"
+  RUST_VERSION: "1.75"
+  CARGO_NDK_VERSION: "3.1.2"
+  LLVM_VERSION: "15.0.6"
+  FLUTTER_VERSION: "3.24.5"
+  ANDROID_FLUTTER_VERSION: "3.24.5"
+  VCPKG_BINARY_SOURCES: "clear;x-gha,readwrite"
+  VCPKG_COMMIT_ID: "9e593bb18ea69cc5095e012465dcd675a822ed0d"
+  NDK_VERSION: "r28c"
+  CARGO_EXPAND_VERSION: "1.0.95"
+  FLUTTER_RUST_BRIDGE_VERSION: "1.80.1"
+  BRIDGE_FLUTTER_VERSION: "3.22.3"
+
+jobs:
+  # ---------- 1. 生成 flutter_rust_bridge 胶水代码（Linux）----------
+  generate-bridge:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout upstream
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          repository: ${{ env.UPSTREAM_REPO }}
+          ref: ${{ env.UPSTREAM_TAG }}
+          submodules: recursive
+          persist-credentials: false
+      - name: Checkout branding
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          path: brand
+          persist-credentials: false
+      - name: Apply branding
+        env:
+          CHUANYUE_SERVER_HOST: ${{ inputs.server_host || secrets.CHUANYUE_SERVER_HOST }}
+          CHUANYUE_LEGACY_HOSTS: ${{ secrets.CHUANYUE_LEGACY_HOSTS }}
+          CHUANYUE_API_SERVER: ${{ inputs.api_server }}
+          CHUANYUE_PUB_KEY: ${{ secrets.CHUANYUE_PUB_KEY }}
+          CHUANYUE_ANDROID_CONTROLLER_ONLY: ${{ inputs.android_controller_only }}
+        run: bash brand/apply-branding.sh brand/icon-chuanyue.png brand/icon-chuanyue-small.png .
+      - name: Install prerequisites
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y clang cmake curl gcc git g++ libclang-dev libgtk-3-dev llvm-dev nasm ninja-build pkg-config wget
+      - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          targets: x86_64-unknown-linux-gnu
+          components: "rustfmt"
+      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+        with:
+          prefix-key: bridge-ubuntu-22.04
+      - name: Cache Bridge
+        uses: actions/cache@6f8efc29b200d32929f49075959781ed54ec270c # v3
+        with:
+          path: /tmp/flutter_rust_bridge
+          key: bridge-${{ env.BRIDGE_FLUTTER_VERSION }}
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
+        with:
+          channel: "stable"
+          flutter-version: ${{ env.BRIDGE_FLUTTER_VERSION }}
+          cache: true
+      - name: Install flutter rust bridge deps
+        run: |
+          cargo install cargo-expand --version ${{ env.CARGO_EXPAND_VERSION }} --locked
+          cargo install flutter_rust_bridge_codegen --version ${{ env.FLUTTER_RUST_BRIDGE_VERSION }} --features "uuid" --locked
+          sed -i -e 's/extended_text: 14.0.0/extended_text: 13.0.0/g' flutter/pubspec.yaml
+          pushd flutter && flutter pub get && popd
+      - name: Run flutter rust bridge
+        run: |
+          ~/.cargo/bin/flutter_rust_bridge_codegen --rust-input ./src/flutter_ffi.rs --dart-output ./flutter/lib/generated_bridge.dart --c-output ./flutter/macos/Runner/bridge_generated.h
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: bridge-artifact
+          retention-days: 1
+          path: |
+            ./src/bridge_generated.rs
+            ./src/bridge_generated.io.rs
+            ./flutter/lib/generated_bridge.dart
+            ./flutter/lib/generated_bridge.freezed.dart
+
+  # ---------- 2a. Windows 隐私模式 DLL ----------
+  build-topmostwindow:
+    if: ${{ inputs.build_windows }}
+    runs-on: windows-2022
+    steps:
+      - uses: microsoft/setup-msbuild@6fb02220983dee41ce7ae257b6f4d8f9bf5ed4ce # v2
+      - name: Build
+        run: |
+          git clone https://github.com/rustdesk-org/RustDeskTempTopMostWindow RustDeskTempTopMostWindow
+          cd RustDeskTempTopMostWindow && git checkout ecd8d6a139eee76845ea66423fb739af450fda90
+          msbuild WindowInjection/WindowInjection.vcxproj -p:Configuration=Release -p:Platform=x64 /p:TargetVersion=Windows10
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: topmostwindow-x64
+          retention-days: 1
+          path: RustDeskTempTopMostWindow/WindowInjection/x64/Release/WindowInjection.dll
+
+  # ---------- 2b. Windows x64 ----------
+  build-windows:
+    if: ${{ inputs.build_windows }}
+    needs: [generate-bridge, build-topmostwindow]
+    runs-on: windows-2022
+    env:
+      TARGET: x86_64-pc-windows-msvc
+      VCPKG_TRIPLET: x64-windows-static
+    steps:
+      - name: Export GitHub Actions cache environment variables
+        uses: actions/github-script@d7906e4ad0b1822421a7e6a35d5ca353c962f410 # v6
+        with:
+          script: |
+            core.exportVariable('ACTIONS_CACHE_URL', process.env.ACTIONS_CACHE_URL || '');
+            core.exportVariable('ACTIONS_RUNTIME_TOKEN', process.env.ACTIONS_RUNTIME_TOKEN || '');
+      - name: Checkout upstream
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          repository: ${{ env.UPSTREAM_REPO }}
+          ref: ${{ env.UPSTREAM_TAG }}
+          submodules: recursive
+          persist-credentials: false
+      - name: Checkout branding
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          path: brand
+          persist-credentials: false
+      - name: Apply branding
+        shell: bash
+        env:
+          CHUANYUE_SERVER_HOST: ${{ inputs.server_host || secrets.CHUANYUE_SERVER_HOST }}
+          CHUANYUE_LEGACY_HOSTS: ${{ secrets.CHUANYUE_LEGACY_HOSTS }}
+          CHUANYUE_API_SERVER: ${{ inputs.api_server }}
+          CHUANYUE_PUB_KEY: ${{ secrets.CHUANYUE_PUB_KEY }}
+        run: bash brand/apply-branding.sh brand/icon-chuanyue.png brand/icon-chuanyue-small.png .
+      - name: Restore bridge files
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: bridge-artifact
+          path: ./
+      - uses: KyleMayes/install-llvm-action@ebc0426251bc40c7cd31162802432c68818ab8f0 # v2.0.9
+        with:
+          version: ${{ env.LLVM_VERSION }}
+      - name: Ensure unzip is available for flutter-action
+        shell: pwsh
+        run: |
+          if (-not (Get-Command unzip -ErrorAction SilentlyContinue)) {
+            choco install unzip -y --no-progress
+          }
+      - uses: subosito/flutter-action@2783a3f08e1baf891508463f8c6653c258246225 # v2.12.0
+        with:
+          channel: "stable"
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          architecture: x64
+      - name: Replace engine with rustdesk custom flutter engine
+        run: |
+          flutter doctor -v
+          flutter precache --windows
+          Invoke-WebRequest -Uri https://github.com/rustdesk/engine/releases/download/main/windows-x64-release.zip -OutFile windows-x64-release.zip
+          Expand-Archive -Path windows-x64-release.zip -DestinationPath windows-x64-release
+          mv -Force windows-x64-release/*  C:/hostedtoolcache/windows/flutter/stable-${{ env.FLUTTER_VERSION }}-x64/bin/cache/artifacts/engine/windows-x64-release/
+      - name: Patch flutter
+        shell: bash
+        run: |
+          cp .github/patches/flutter_3.24.4_dropdown_menu_enableFilter.diff $(dirname $(dirname $(which flutter)))
+          cd $(dirname $(dirname $(which flutter)))
+          git apply flutter_3.24.4_dropdown_menu_enableFilter.diff
+      - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
+        with:
+          toolchain: ${{ env.SCITER_RUST_VERSION }}
+          targets: ${{ env.TARGET }}
+          components: "rustfmt"
+      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+        with:
+          prefix-key: windows-2022
+      - uses: lukka/run-vcpkg@b1a0dd252f06b9e25b3c022a9a03bd7a427fb6a2 # v11
+        with:
+          vcpkgDirectory: C:\vcpkg
+          vcpkgGitCommitId: ${{ env.VCPKG_COMMIT_ID }}
+          doNotCache: false
+      - name: Install vcpkg dependencies
+        shell: bash
+        env:
+          VCPKG_DEFAULT_HOST_TRIPLET: ${{ env.VCPKG_TRIPLET }}
+        run: |
+          $VCPKG_ROOT/vcpkg install --triplet $VCPKG_TRIPLET --x-install-root="$VCPKG_ROOT/installed" || {
+            find "${VCPKG_ROOT}/" -name "*.log" | while read -r f; do echo "== $f"; cat "$f"; done; exit 1; }
+      - name: Build
+        run: |
+          python3 .\build.py --portable --flutter --skip-portable-pack --hwcodec --vram
+          mv ./flutter/build/windows/x64/runner/Release ./rustdesk
+          Invoke-WebRequest -Uri https://github.com/rustdesk-org/rdev/releases/download/usbmmidd_v2/usbmmidd_v2.zip -OutFile usbmmidd_v2.zip
+          Expand-Archive usbmmidd_v2.zip -DestinationPath .
+          Remove-Item -Path usbmmidd_v2\Win32 -Recurse
+          Remove-Item -Path "usbmmidd_v2\deviceinstaller64.exe", "usbmmidd_v2\deviceinstaller.exe", "usbmmidd_v2\usbmmidd.bat"
+          mv -Force .\usbmmidd_v2 ./rustdesk
+          mv ./rustdesk/rustdesk.exe ./rustdesk/${{ env.APP_NAME }}.exe
+      - name: Add topmost window dll
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: topmostwindow-x64
+          path: ./rustdesk
+      - name: Build self-extracted exe
+        shell: bash
+        run: |
+          sed -i '/dpiAware/d' res/manifest.xml
+          pushd ./libs/portable
+          pip3 install -r requirements.txt
+          python3 ./generate.py -f ../../rustdesk/ -o . -e ../../rustdesk/${APP_NAME}.exe
+          popd
+          mkdir -p ./out
+          mv ./target/release/rustdesk-portable-packer.exe ./out/${APP_NAME}-${UPSTREAM_TAG}-v16-x86_64.exe
+      - uses: microsoft/setup-msbuild@6fb02220983dee41ce7ae257b6f4d8f9bf5ed4ce # v2
+      - name: Build msi (可选，失败不影响 exe)
+        continue-on-error: true
+        run: |
+          pushd ./res/msi
+          python preprocess.py --arp -d ../../rustdesk --app-name ${{ env.APP_NAME }}
+          nuget restore msi.sln
+          msbuild msi.sln -p:Configuration=Release -p:Platform=x64 /p:TargetVersion=Windows10
+          $msi = Get-ChildItem ./Package/bin/*/Release/en-us/Package.msi | Select-Object -First 1
+          mv $msi.FullName ../../out/${{ env.APP_NAME }}-${{ env.UPSTREAM_TAG }}-v16-x86_64.msi
+          popd
+      - name: Build Pure Chinese Setup Wizard (Inno Setup + EasyTier)
+        env:
+          CHUANYUE_SERVER_HOST: ${{ inputs.server_host || secrets.CHUANYUE_SERVER_HOST }}
+          CHUANYUE_OFFICE_VIP: ${{ secrets.CHUANYUE_OFFICE_VIP }}
+          CHUANYUE_LAN_CIDRS: ${{ secrets.CHUANYUE_LAN_CIDRS }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+          Invoke-WebRequest -Uri "https://github.com/EasyTier/EasyTier/releases/download/v2.6.4/easytier-windows-x86_64-v2.6.4.zip" -OutFile "easytier.zip"
+          Expand-Archive -Path "easytier.zip" -DestinationPath "easytier-extract" -Force
+          $etDest = Join-Path (Get-Location) "brand\installer\easytier-core"
+          New-Item -ItemType Directory -Path $etDest -Force | Out-Null
+          foreach ($f in @("easytier-core.exe", "easytier-cli.exe", "wintun.dll", "Packet.dll", "WinDivert64.sys")) {
+            $hit = Get-ChildItem -Path "easytier-extract" -Recurse -File -Filter $f | Select-Object -First 1
+            if ($hit) { Copy-Item $hit.FullName -Destination (Join-Path $etDest $f) -Force }
+          }
+          foreach ($req in @("easytier-core.exe", "easytier-cli.exe", "wintun.dll", "Packet.dll")) {
+            if (-not (Test-Path (Join-Path $etDest $req))) { throw "Missing EasyTier file: $req" }
+          }
+          $iscc = @("C:\Program Files (x86)\Inno Setup 6\ISCC.exe", "C:\Program Files\Inno Setup 6\ISCC.exe") | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $iscc) {
+            choco install innosetup -y --no-progress
+            $iscc = @("C:\Program Files (x86)\Inno Setup 6\ISCC.exe", "C:\Program Files\Inno Setup 6\ISCC.exe") | Where-Object { Test-Path $_ } | Select-Object -First 1
+          }
+          if (-not $iscc) { throw "ISCC.exe not found after choco install" }
+          $innoDir = Split-Path $iscc -Parent
+          $islDest = Join-Path (Get-Location) "brand\installer\ChineseSimplified.isl"
+          $islSrc = @(
+            (Join-Path $innoDir "Languages\ChineseSimplified.isl"),
+            (Join-Path $innoDir "Languages\Unofficial\ChineseSimplified.isl")
+          ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if ($islSrc) {
+            Copy-Item $islSrc -Destination $islDest -Force
+          } elseif (-not (Test-Path $islDest)) {
+            Invoke-WebRequest -Uri "https://raw.githubusercontent.com/jrsoftware/issrc/main/Files/Languages/ChineseSimplified.isl" -OutFile $islDest
+          }
+          if (-not (Test-Path $islDest) -or ((Get-Item $islDest).Length -lt 1000)) { throw "ChineseSimplified.isl invalid" }
+          $psPath = (Resolve-Path "brand\installer\setup-easytier.ps1").Path
+          $psContent = Get-Content -Path $psPath -Raw -Encoding UTF8
+          $sHost = ($env:CHUANYUE_SERVER_HOST).Trim()
+          if (-not $sHost) { throw "Missing CHUANYUE_SERVER_HOST secret" }
+          $provUrl = "https://$sHost/api/chuanyue/easytier-config"
+          $officeVip = ($env:CHUANYUE_OFFICE_VIP).Trim()
+          $lanCidrs = ($env:CHUANYUE_LAN_CIDRS).Trim()
+          $psContent = $psContent.Replace("__CHUANYUE_PROVISION_URL__", $provUrl)
+          $psContent = $psContent.Replace("__CHUANYUE_OFFICE_VIP__", $officeVip)
+          $psContent = $psContent.Replace("__CHUANYUE_LAN_CIDRS__", $lanCidrs)
+          if ($psContent -match "__CHUANYUE_[A-Z_]+__") { throw "Unreplaced placeholder in setup-easytier.ps1" }
+          $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+          [System.IO.File]::WriteAllText($psPath, $psContent, $utf8NoBom)
+          Write-Host "Injected installer runtime parameters from Secrets (values suppressed)."
+          $clientExe = (Resolve-Path ("out\" + $env:APP_NAME + "-" + $env:UPSTREAM_TAG + "-v16-x86_64.exe")).Path
+          $appIcon = (Resolve-Path "res\icon.ico").Path
+          $outDir = (Resolve-Path "out").Path
+          $issPath = (Resolve-Path "brand\installer\chuanyue-allinone.iss").Path
+          & $iscc "/DAPP_VERSION=1.5.3-v16" "/DCLIENT_EXE=$clientExe" "/DEASYTIER_DIR=$etDest" "/DAPP_ICON=$appIcon" "/DOUT_DIR=$outDir" $issPath
+          if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit code $LASTEXITCODE" }
+          $setupExe = Join-Path $outDir ($env:APP_NAME + "-" + $env:UPSTREAM_TAG + "-v16-Setup.exe")
+          if (-not (Test-Path $setupExe) -or ((Get-Item $setupExe).Length -lt 25MB)) { throw "Setup installer missing or too small" }
+      - name: Checksums
+        shell: bash
+        run: cd out && sha256sum * | tee SHA256SUMS.txt
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: chuanyue-remote-v16-windows-x64
+          retention-days: 7
+          path: ./out
+          if-no-files-found: error
+
+  # ---------- 3. Android arm64 ----------
+  build-android:
+    if: ${{ inputs.build_android }}
+    needs: [generate-bridge]
+    runs-on: ubuntu-24.04
+    env:
+      TARGET: aarch64-linux-android
+    steps:
+      - uses: jlumbroso/free-disk-space@54081f138730dfa15788a46383842cd2f914a1be # v1.3.1
+        with:
+          tool-cache: false
+          android: false
+          dotnet: true
+          haskell: true
+          large-packages: false
+          docker-images: true
+          swap-storage: false
+      - name: Export GitHub Actions cache environment variables
+        uses: actions/github-script@d7906e4ad0b1822421a7e6a35d5ca353c962f410 # v6
+        with:
+          script: |
+            core.exportVariable('ACTIONS_CACHE_URL', process.env.ACTIONS_CACHE_URL || '');
+            core.exportVariable('ACTIONS_RUNTIME_TOKEN', process.env.ACTIONS_RUNTIME_TOKEN || '');
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang cmake curl gcc-multilib git g++ g++-multilib libayatana-appindicator3-dev \
+            libasound2-dev libc6-dev libclang-dev libunwind-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
+            libgtk-3-dev libpulse-dev libva-dev libxcb-randr0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxdo-dev \
+            libxfixes-dev llvm-dev nasm ninja-build openjdk-17-jdk-headless pkg-config tree wget
+      - name: Checkout upstream
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          repository: ${{ env.UPSTREAM_REPO }}
+          ref: ${{ env.UPSTREAM_TAG }}
+          submodules: recursive
+          persist-credentials: false
+      - name: Checkout branding
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          path: brand
+          persist-credentials: false
+      - name: Apply branding
+        env:
+          CHUANYUE_SERVER_HOST: ${{ inputs.server_host || secrets.CHUANYUE_SERVER_HOST }}
+          CHUANYUE_LEGACY_HOSTS: ${{ secrets.CHUANYUE_LEGACY_HOSTS }}
+          CHUANYUE_API_SERVER: ${{ inputs.api_server }}
+          CHUANYUE_PUB_KEY: ${{ secrets.CHUANYUE_PUB_KEY }}
+          CHUANYUE_ANDROID_CONTROLLER_ONLY: ${{ inputs.android_controller_only }}
+        run: bash brand/apply-branding.sh brand/icon-chuanyue.png brand/icon-chuanyue-small.png .
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
+        with:
+          channel: "stable"
+          flutter-version: ${{ env.ANDROID_FLUTTER_VERSION }}
+      - name: Patch flutter
+        run: |
+          cd $(dirname $(dirname $(which flutter)))
+          git apply ${{ github.workspace }}/.github/patches/flutter_3.24.4_dropdown_menu_enableFilter.diff
+      - uses: nttld/setup-ndk@ed92fe6cadad69be94a966a7ee3271275e62f779 # v1
+        id: setup-ndk
+        with:
+          ndk-version: ${{ env.NDK_VERSION }}
+          add-to-path: true
+      - uses: lukka/run-vcpkg@b1a0dd252f06b9e25b3c022a9a03bd7a427fb6a2 # v11
+        with:
+          vcpkgDirectory: /opt/artifacts/vcpkg
+          vcpkgGitCommitId: ${{ env.VCPKG_COMMIT_ID }}
+          doNotCache: false
+      - name: Install vcpkg dependencies
+        env:
+          ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
+        run: |
+          ./flutter/build_android_deps.sh arm64-v8a || {
+            find "${VCPKG_ROOT}/" -name "*.log" | while read -r f; do echo "== $f"; cat "$f"; done; exit 1; }
+      - name: Restore bridge files
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: bridge-artifact
+          path: ./
+      - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          components: "rustfmt"
+      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+        with:
+          prefix-key: rustdesk-lib-cache-android
+          key: ${{ env.TARGET }}
+      - name: Build rustdesk lib
+        env:
+          ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
+          ANDROID_NDK_ROOT: ${{ steps.setup-ndk.outputs.ndk-path }}
+        run: |
+          rustup target add $TARGET
+          cargo install cargo-ndk --version ${{ env.CARGO_NDK_VERSION }} --locked
+          ./flutter/ndk_arm64.sh
+      - name: Prepare signing
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+        run: |
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
+            echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > flutter/android/app/chuanyue-release.p12
+            umask 077
+            {
+              echo "storeFile=chuanyue-release.p12"
+              echo "storePassword=$ANDROID_KEYSTORE_PASSWORD"
+              echo "keyPassword=$ANDROID_KEYSTORE_PASSWORD"
+              echo "keyAlias=$ANDROID_KEY_ALIAS"
+            } > flutter/android/key.properties
+            echo "使用固定签名（可直接覆盖升级旧版川岳远程）"
+          else
+            sed -i "s/signingConfigs.release/signingConfigs.debug/g" ./flutter/android/app/build.gradle
+            echo "::warning::未配置签名 secrets，本次 APK 使用临时 debug 签名"
+          fi
+      - name: Build apk
+        env:
+          JAVA_HOME: /usr/lib/jvm/java-17-openjdk-amd64
+          ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
+          ANDROID_CONTROLLER_ONLY: ${{ inputs.android_controller_only }}
+        run: |
+          export PATH=/usr/lib/jvm/java-17-openjdk-amd64/bin:$PATH
+          sed -i "s/org.gradle.jvmargs=-Xmx1024M/org.gradle.jvmargs=-Xmx2g/g" ./flutter/android/gradle.properties
+          mkdir -p ./flutter/android/app/src/main/jniLibs/arm64-v8a
+          cp ${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so ./flutter/android/app/src/main/jniLibs/arm64-v8a/
+          cp ./target/$TARGET/release/liblibrustdesk.so ./flutter/android/app/src/main/jniLibs/arm64-v8a/librustdesk.so
+          pushd flutter
+          flutter build apk --release --target-platform android-arm64 --split-per-abi
+          popd
+          mkdir -p out
+          if [ "$ANDROID_CONTROLLER_ONLY" = "true" ]; then
+            APK_NAME="${APP_NAME}-${UPSTREAM_TAG}-v16-controller-aarch64.apk"
+          else
+            APK_NAME="${APP_NAME}-${UPSTREAM_TAG}-v16-aarch64.apk"
+          fi
+          mv flutter/build/app/outputs/flutter-apk/app-arm64-v8a-release.apk "out/${APK_NAME}"
+          rm -f flutter/android/app/chuanyue-release.p12 flutter/android/key.properties
+          if [ "$ANDROID_CONTROLLER_ONLY" = "true" ]; then
+            python3 - "out/${APK_NAME}" <<'PYEOF'
+          import struct, sys, zipfile
+          with zipfile.ZipFile(sys.argv[1]) as z:
+              buf = z.read("AndroidManifest.xml")
+          pos = 8
+          strs = []
+          while pos < len(buf):
+              ctype, hsz, csz = struct.unpack_from("<HHI", buf, pos)
+              if ctype == 0x0001:
+                  scount, _, flags, soff, _ = struct.unpack_from("<IIIII", buf, pos + 8)
+                  utf8 = bool(flags & (1 << 8))
+                  offsets = struct.unpack_from(f"<{scount}I", buf, pos + 28)
+                  base = pos + soff
+                  for o in offsets:
+                      q = base + o
+                      if utf8:
+                          n = buf[q]; q += 1
+                          if n & 0x80: n = ((n & 0x7f) << 8) | buf[q]; q += 1
+                          blen = buf[q]; q += 1
+                          if blen & 0x80: blen = ((blen & 0x7f) << 8) | buf[q]; q += 1
+                          strs.append(buf[q:q+blen].decode("utf-8", "replace"))
+                      else:
+                          n = struct.unpack_from("<H", buf, q)[0]; q += 2
+                          if n & 0x8000: n = ((n & 0x7fff) << 16) | struct.unpack_from("<H", buf, q)[0]; q += 2
+                          strs.append(buf[q:q+n*2].decode("utf-16le", "replace"))
+                  break
+              pos += csz
+          banned = [
+              "BIND_ACCESSIBILITY_SERVICE",
+              "AccessibilityService",
+              "FOREGROUND_SERVICE_MEDIA_PROJECTION",
+              "SYSTEM_ALERT_WINDOW",
+              "RECEIVE_BOOT_COMPLETED",
+              "REQUEST_IGNORE_BATTERY_OPTIMIZATIONS",
+              "InputService",
+              "MainService",
+              "FloatingWindowService",
+              "BootReceiver",
+          ]
+          found = [b for b in banned if any(b in s for s in strs)]
+          print("Merged manifest permissions:", sorted({s for s in strs if "permission" in s.lower()}))
+          if found:
+              sys.exit(f"ERROR: banned remote-host entries still present in APK manifest: {found}")
+          print("Controller-only manifest audit PASSED (0 banned entries).")
+          PYEOF
+          fi
+          cd out && sha256sum * | tee SHA256SUMS.txt
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: ${{ inputs.android_controller_only && 'chuanyue-remote-v16-android-controller-arm64' || 'chuanyue-remote-v16-android-arm64' }}
+          retention-days: 7
+          path: ./out
+          if-no-files-found: error

@@ -1,0 +1,12 @@
+*.p12
+*.jks
+*.keystore
+*.pem
+*.env
+*.key
+secrets/
+easytier-private/
+dist/
+out/
+__pycache__/
+*.pyc
