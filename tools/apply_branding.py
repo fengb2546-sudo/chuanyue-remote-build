@@ -5346,7 +5346,7 @@ def apply_v16_reconnect_and_punch(src: Path):
         {
             let state_lock = self.connection_round_state.lock().unwrap();
             if self.thread.lock().unwrap().is_some()
-                && state_lock.state == ConnectionState::Connecting
+                && matches!(state_lock.state, ConnectionState::Connecting)
             {
                 log::info!("[CY-RECONNECT] retry_direct blocked reason=connecting");
                 return "connecting".to_owned();
