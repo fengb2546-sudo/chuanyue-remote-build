@@ -1,0 +1,134 @@
+name: repack-setup
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_run_id:
+        description: "已编译完成 Windows 产物的 chuanyue-build Run ID"
+        default: "50514248128"
+        required: true
+      artifact_name:
+        description: "源 Artifact 名称"
+        default: "chuanyue-remote-v16-windows-x64"
+        required: true
+      app_version:
+        description: "安装包版本号"
+        default: "1.5.3-v16"
+        required: true
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  repack-setup:
+    runs-on: windows-2022
+    steps:
+      - name: Checkout build repo
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          path: brand
+          persist-credentials: false
+
+      - name: Download compiled Windows client exe
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          New-Item -ItemType Directory -Path downloaded, out -Force | Out-Null
+          gh run download ${{ inputs.source_run_id }} -R ${{ github.repository }} -n ${{ inputs.artifact_name }} -D downloaded
+          $client = Get-ChildItem -Path downloaded -Recurse -File -Filter "ChuanyueRemote-*-x86_64.exe" | Select-Object -First 1
+          if (-not $client) { throw "Client exe not found in downloaded artifact" }
+          Copy-Item $client.FullName -Destination "out\ChuanyueRemote-client.exe" -Force
+
+      - name: Inject Secrets (UTF-8 BOM) and Package Setup.exe
+        env:
+          CHUANYUE_SERVER_HOST: ${{ secrets.CHUANYUE_SERVER_HOST }}
+          CHUANYUE_OFFICE_VIP: ${{ secrets.CHUANYUE_OFFICE_VIP }}
+          CHUANYUE_LAN_CIDRS: ${{ secrets.CHUANYUE_LAN_CIDRS }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+
+          $psPath = (Resolve-Path "brand\installer\setup-easytier.ps1").Path
+          $psContent = Get-Content -Path $psPath -Raw -Encoding UTF8
+          $sHost = ($env:CHUANYUE_SERVER_HOST).Trim()
+          if (-not $sHost) { throw "Missing CHUANYUE_SERVER_HOST secret" }
+          $provUrl = "https://$sHost/api/chuanyue/easytier-config"
+          $officeVip = ($env:CHUANYUE_OFFICE_VIP).Trim()
+          $lanCidrs = ($env:CHUANYUE_LAN_CIDRS).Trim()
+          $psContent = $psContent.Replace("__CHUANYUE_PROVISION_URL__", $provUrl)
+          $psContent = $psContent.Replace("__CHUANYUE_OFFICE_VIP__", $officeVip)
+          $psContent = $psContent.Replace("__CHUANYUE_LAN_CIDRS__", $lanCidrs)
+          if ($psContent -match "__CHUANYUE_[A-Z_]+__") { throw "Unreplaced placeholder in setup-easytier.ps1" }
+          $utf8Bom = New-Object System.Text.UTF8Encoding($true)
+          [System.IO.File]::WriteAllText($psPath, $psContent, $utf8Bom)
+          $bomBytes = [System.IO.File]::ReadAllBytes($psPath)[0..2]
+          if ($bomBytes[0] -ne 0xEF -or $bomBytes[1] -ne 0xBB -or $bomBytes[2] -ne 0xBF) { throw "setup-easytier.ps1 missing UTF-8 BOM" }
+          $parseErrs = $null
+          [System.Management.Automation.Language.Parser]::ParseFile($psPath, [ref]$null, [ref]$parseErrs) | Out-Null
+          if ($parseErrs.Count -gt 0) {
+            $parseErrs | ForEach-Object { Write-Error "PS parse error @ L$($_.Extent.StartLineNumber): $($_.Message)" }
+            throw "setup-easytier.ps1 failed PowerShell 5.1 syntax check ($($parseErrs.Count) errors)"
+          }
+          Write-Host "Injected installer runtime parameters (UTF-8 BOM + PS parse check PASSED, values suppressed)."
+
+          python -m pip install --quiet pillow
+          @'
+          from PIL import Image
+          im = Image.open(r'brand\icon-chuanyue.png').convert('RGBA')
+          sizes = [16, 24, 32, 48, 64, 128, 256]
+          frames = [im.resize((s, s), Image.LANCZOS) for s in sizes]
+          frames[-1].save(r'brand\installer\app.ico', format='ICO', sizes=[(s, s) for s in sizes], append_images=frames[:-1])
+          '@ | python -
+
+          Invoke-WebRequest -Uri "https://github.com/EasyTier/EasyTier/releases/download/v2.6.4/easytier-windows-x86_64-v2.6.4.zip" -OutFile "easytier.zip"
+          Expand-Archive -Path "easytier.zip" -DestinationPath "easytier-extract" -Force
+          $etDest = Join-Path (Get-Location) "brand\installer\easytier-core"
+          New-Item -ItemType Directory -Path $etDest -Force | Out-Null
+          foreach ($f in @("easytier-core.exe", "easytier-cli.exe", "wintun.dll", "Packet.dll", "WinDivert64.sys")) {
+            $hit = Get-ChildItem -Path "easytier-extract" -Recurse -File -Filter $f | Select-Object -First 1
+            if ($hit) { Copy-Item $hit.FullName -Destination (Join-Path $etDest $f) -Force }
+          }
+          foreach ($req in @("easytier-core.exe", "easytier-cli.exe", "wintun.dll", "Packet.dll")) {
+            if (-not (Test-Path (Join-Path $etDest $req))) { throw "Missing EasyTier file: $req" }
+          }
+
+          $iscc = @("C:\Program Files (x86)\Inno Setup 6\ISCC.exe", "C:\Program Files\Inno Setup 6\ISCC.exe") | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $iscc) {
+            choco install innosetup -y --no-progress
+            $iscc = @("C:\Program Files (x86)\Inno Setup 6\ISCC.exe", "C:\Program Files\Inno Setup 6\ISCC.exe") | Where-Object { Test-Path $_ } | Select-Object -First 1
+          }
+          if (-not $iscc) { throw "ISCC.exe not found" }
+
+          $innoDir = Split-Path $iscc -Parent
+          $islDest = Join-Path (Get-Location) "brand\installer\ChineseSimplified.isl"
+          $islSrc = @(
+            (Join-Path $innoDir "Languages\ChineseSimplified.isl"),
+            (Join-Path $innoDir "Languages\Unofficial\ChineseSimplified.isl")
+          ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if ($islSrc) {
+            Copy-Item $islSrc -Destination $islDest -Force
+          }
+
+          $clientExe = (Resolve-Path "out\ChuanyueRemote-client.exe").Path
+          $appIcon = (Resolve-Path "brand\installer\app.ico").Path
+          $outDir = (Resolve-Path "out").Path
+          $issPath = (Resolve-Path "brand\installer\chuanyue-allinone.iss").Path
+          & $iscc "/DAPP_VERSION=${{ inputs.app_version }}" "/DCLIENT_EXE=$clientExe" "/DEASYTIER_DIR=$etDest" "/DAPP_ICON=$appIcon" "/DOUT_DIR=$outDir" $issPath
+          if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit code $LASTEXITCODE" }
+
+          Remove-Item "out\ChuanyueRemote-client.exe" -Force
+          $setupExe = Join-Path $outDir ("ChuanyueRemote-" + "${{ inputs.app_version }}" + "-Setup.exe")
+          if (-not (Test-Path $setupExe) -or ((Get-Item $setupExe).Length -lt 25MB)) { throw "Setup installer missing or too small" }
+
+      - name: Checksums
+        shell: bash
+        run: cd out && sha256sum * | tee SHA256SUMS.txt
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: chuanyue-remote-v16-setup-fixed
+          retention-days: 7
+          path: ./out
+          if-no-files-found: error

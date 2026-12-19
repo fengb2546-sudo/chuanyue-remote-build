@@ -315,9 +315,17 @@ jobs:
           $psContent = $psContent.Replace("__CHUANYUE_OFFICE_VIP__", $officeVip)
           $psContent = $psContent.Replace("__CHUANYUE_LAN_CIDRS__", $lanCidrs)
           if ($psContent -match "__CHUANYUE_[A-Z_]+__") { throw "Unreplaced placeholder in setup-easytier.ps1" }
-          $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-          [System.IO.File]::WriteAllText($psPath, $psContent, $utf8NoBom)
-          Write-Host "Injected installer runtime parameters from Secrets (values suppressed)."
+          $utf8Bom = New-Object System.Text.UTF8Encoding($true)
+          [System.IO.File]::WriteAllText($psPath, $psContent, $utf8Bom)
+          $bomBytes = [System.IO.File]::ReadAllBytes($psPath)[0..2]
+          if ($bomBytes[0] -ne 0xEF -or $bomBytes[1] -ne 0xBB -or $bomBytes[2] -ne 0xBF) { throw "setup-easytier.ps1 missing UTF-8 BOM" }
+          $parseErrs = $null
+          [System.Management.Automation.Language.Parser]::ParseFile($psPath, [ref]$null, [ref]$parseErrs) | Out-Null
+          if ($parseErrs.Count -gt 0) {
+            $parseErrs | ForEach-Object { Write-Error "PS parse error @ L$($_.Extent.StartLineNumber): $($_.Message)" }
+            throw "setup-easytier.ps1 failed PowerShell 5.1 syntax check ($($parseErrs.Count) errors)"
+          }
+          Write-Host "Injected installer runtime parameters (UTF-8 BOM + PS parse check PASSED, values suppressed)."
           $clientExe = (Resolve-Path ("out\" + $env:APP_NAME + "-" + $env:UPSTREAM_TAG + "-v16-x86_64.exe")).Path
           $appIcon = (Resolve-Path "res\icon.ico").Path
           $outDir = (Resolve-Path "out").Path
