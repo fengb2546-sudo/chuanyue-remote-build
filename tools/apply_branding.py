@@ -55,7 +55,7 @@ ANDROID_APP_ID = "com.chuanyue.remote"
 
 # 版本号自增基线：保留 Cargo.toml=1.5.3（维持协议与 MSI WiX 数字版本兼容），
 # 对 flutter/pubspec.yaml 注入 1.5.3-v<build_num>+<71+build_num>，同步到内置更新器
-CHUANYUE_BUILD = 16
+CHUANYUE_BUILD = 17
 UPSTREAM_BASE_VERSION = "1.5.3"
 UPSTREAM_PUBSPEC_BUILD = 71
 
@@ -684,6 +684,11 @@ async fn handle_fs("""),
       // 先将 waitForFirstImage 置 true，防止 imageReady 触发 dismissAll 秒关重连 Loading
       _ffi.ffiModel.waitForFirstImage.value = true;
       _ffi.ffiModel.reconnect(_ffi.dialogManager, sessionId, false);
+      Future.delayed(const Duration(seconds: 15), () {
+        if (mounted && _ffi.ffiModel.waitForFirstImage.isTrue) {
+          showToast('直连重连耗时较长，可点击「取消」退出后重新进入');
+        }
+      });
     } catch (e) {
       showToast('重试直连失败：$e');
     } finally {
@@ -4345,6 +4350,19 @@ void showChuanyueActionSheet({
                                                             gFFI.dialogManager,
                                                             sessionId,
                                                             false);
+                                                        Future.delayed(
+                                                            const Duration(
+                                                                seconds: 15),
+                                                            () {
+                                                          if (mounted &&
+                                                              gFFI
+                                                                  .ffiModel
+                                                                  .waitForFirstImage
+                                                                  .isTrue) {
+                                                            showToast(
+                                                                '直连重连耗时较长，可点击「取消」退出后重新进入');
+                                                          }
+                                                        });
                                                       } catch (e) {
                                                         showToast(
                                                             '重试直连失败：$e');
@@ -5301,40 +5319,19 @@ def apply_v16_reconnect_and_punch(src: Path):
     """v16：修复重连卡死、精准解除强制中继锁定、补齐主控端诊断日志与 UDP 等待下限保护。"""
     # 1) src/ui_session_interface.rs：保持普通 reconnect 语义，新增 prepare_retry_direct 显式解除强制中继
     edit("src/ui_session_interface.rs", [
-        ("""        if self.thread.lock().unwrap().is_some() {
-            match connection_round_state_lock.state {
-                ConnectionState::Connecting => return,
-                ConnectionState::Connected => self.send(Data::Close),
-                ConnectionState::Disconnected => {}
-            }
-        }
-        let round = connection_round_state_lock.new_round();
-        drop(connection_round_state_lock);""",
-         """        if self.thread.lock().unwrap().is_some() {
-            match connection_round_state_lock.state {
-                ConnectionState::Connecting => {
+        ("""                ConnectionState::Connecting => return,""",
+         """                ConnectionState::Connecting => {
                     log::info!("[CY-RECONNECT] skipped reason=connecting");
                     return;
-                }
-                ConnectionState::Connected => self.send(Data::Close),
-                ConnectionState::Disconnected => {}
-            }
-        }
-        let round = connection_round_state_lock.new_round();
+                }"""),
+        ("""        let round = connection_round_state_lock.new_round();
+        drop(connection_round_state_lock);""",
+         """        let round = connection_round_state_lock.new_round();
         drop(connection_round_state_lock);
         log::info!("[CY-RECONNECT] accepted round={} force_relay={}", round, force_relay);"""),
-        ("""        *lock = Some(std::thread::spawn(move || {
-            io_loop(cloned, round);
-        }));
-    }
-
-    #[cfg(not(feature = "flutter"))]""",
-         """        *lock = Some(std::thread::spawn(move || {
-            io_loop(cloned, round);
-        }));
-    }
-
-    pub fn prepare_retry_direct(&self) -> String {
+        ("""    #[cfg(not(feature = "flutter"))]
+    pub fn get_icon_path""",
+         """    pub fn prepare_retry_direct(&self) -> String {
         if hbb_common::config::use_ws() {
             log::info!("[CY-RECONNECT] retry_direct blocked reason=ws");
             return "ws".to_owned();
@@ -5375,7 +5372,8 @@ def apply_v16_reconnect_and_punch(src: Path):
         }
     }
 
-    #[cfg(not(feature = "flutter"))]"""),
+    #[cfg(not(feature = "flutter"))]
+    pub fn get_icon_path"""),
     ], src)
 
     # 2) src/flutter_ffi.rs：暴露 session_prepare_retry_direct 给 Flutter
@@ -5430,6 +5428,110 @@ pub fn session_prepare_retry_direct(session_id: SessionID) -> String {
             punch_type
         );
         msg_out.set_punch_hole_request(PunchHoleRequest {"""),
+    ], src)
+
+
+def apply_v17_fix_reconnect_deadlock(src: Path):
+    """v17：根治 RustDesk 1.5.3 Windows 重连剪贴板 TokioMutex 死锁与旧循环阻塞退出。"""
+    # 1) libs/clipboard/src/lib.rs：每次 get_rx_cliprdr_client 始终新建通道与独立 TokioMutex，彻底杜绝新旧 io_loop 互斥锁死锁
+    edit("libs/clipboard/src/lib.rs", [
+        ("""pub fn get_rx_cliprdr_client(
+    peer_id: &str,
+) -> (i32, Arc<TokioMutex<UnboundedReceiver<ClipboardFile>>>) {
+    let mut lock = VEC_MSG_CHANNEL.write().unwrap();
+    match lock.iter().find(|x| x.peer_id == peer_id) {
+        Some(msg_channel) => (msg_channel.conn_id, msg_channel.receiver.clone()),
+        None => {
+            let (sender, receiver) = unbounded_channel();
+            let receiver = Arc::new(TokioMutex::new(receiver));
+            let receiver2 = receiver.clone();
+            let conn_id = get_conn_id();
+            let msg_channel = MsgChannel {
+                peer_id: peer_id.to_owned(),
+                conn_id,
+                sender,
+                receiver,
+            };
+            lock.push(msg_channel);
+            (conn_id, receiver2)
+        }
+    }
+}""",
+         """pub fn get_rx_cliprdr_client(
+    peer_id: &str,
+) -> (i32, Arc<TokioMutex<UnboundedReceiver<ClipboardFile>>>) {
+    // chuanyue v17: never reuse the previous round's locked TokioMutex<UnboundedReceiver> across reconnects
+    let mut lock = VEC_MSG_CHANNEL.write().unwrap();
+    lock.retain(|x| x.peer_id != peer_id);
+    let (sender, receiver) = unbounded_channel();
+    let receiver = Arc::new(TokioMutex::new(receiver));
+    let receiver2 = receiver.clone();
+    let conn_id = get_conn_id();
+    let msg_channel = MsgChannel {
+        peer_id: peer_id.to_owned(),
+        conn_id,
+        sender,
+        receiver,
+    };
+    lock.push(msg_channel);
+    (conn_id, receiver2)
+}"""),
+    ], src)
+
+    # 2) src/client/io_loop.rs：Data::Close 限时 300ms + 立即移除旧剪贴板通道 + receiver 关闭即退出
+    edit("src/client/io_loop.rs", [
+        ("""                        d = self.receiver.recv() => {
+                            if let Some(d) = d {
+                                if !self.handle_msg_from_ui(d, &mut peer).await {
+                                    break;
+                                }
+                            }
+                        }""",
+         """                        d = self.receiver.recv() => {
+                            if let Some(d) = d {
+                                if !self.handle_msg_from_ui(d, &mut peer).await {
+                                    break;
+                                }
+                            } else {
+                                log::info!("[CY-RECONNECT] old_loop_exit reason=ui_channel_closed");
+                                break;
+                            }
+                        }"""),
+        ("""            Data::Close => {
+                self.send_close_reason(peer, "").await;
+                return false;
+            }""",
+         """            Data::Close => {
+                // chuanyue v17: bound close-reason send and drop old cliprdr channel immediately
+                log::info!("[CY-RECONNECT] old_loop_closing_on_data_close");
+                let _ = tokio::time::timeout(
+                    Duration::from_millis(300),
+                    self.send_close_reason(peer, ""),
+                )
+                .await;
+                #[cfg(any(target_os = "windows", feature = "unix-file-copy-paste"))]
+                if self.client_conn_id != 0 {
+                    clipboard::remove_channel_by_conn_id(self.client_conn_id);
+                }
+                return false;
+            }"""),
+    ], src)
+
+    # 3) src/ui_session_interface.rs：发送 Data::Close 后立刻清空旧 sender 引用，并在后台线程短暂缓冲 120ms 再启动新 io_loop
+    edit("src/ui_session_interface.rs", [
+        ("""                ConnectionState::Connected => self.send(Data::Close),""",
+         """                ConnectionState::Connected => {
+                    self.send(Data::Close);
+                    *self.sender.write().unwrap() = None;
+                }"""),
+        ("""        *lock = Some(std::thread::spawn(move || {
+            io_loop(cloned, round);
+        }));""",
+         """        *lock = Some(std::thread::spawn(move || {
+            // chuanyue v17: give the previous round a brief window on the background thread to close cleanly
+            std::thread::sleep(std::time::Duration::from_millis(120));
+            io_loop(cloned, round);
+        }));"""),
     ], src)
 
 
@@ -5488,6 +5590,7 @@ def main():
     apply_v13_direct_and_encoder(src, host)
     apply_v14_domain_migration(src, host, legacy_hosts=legacy_hosts)
     apply_v16_reconnect_and_punch(src)
+    apply_v17_fix_reconnect_deadlock(src)
     if a.android_controller_only:
         apply_android_controller_only(src)
 
