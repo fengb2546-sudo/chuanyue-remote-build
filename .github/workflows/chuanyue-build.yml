@@ -1,4 +1,4 @@
-# 川岳远程 v18（RustDesk 1.5.3 手机端黑边虚拟触控板 + 本地文本/语音与快捷指令 + 单手左右侧栏 + 单设备记忆 + 继承 v17 防重连死锁与 v16/v15 全部能力）编译：Windows x64 + Android arm64
+# 川岳远程 v19（RustDesk 1.5.3 VP8 禁丢帧+提码率防卡顿 + 三档优先级 P2P 竞速与 STUN/打洞优化 + 继承 v18/v17/v16 全部能力）编译：Windows x64 + Android arm64
 # 相比 v2 的改动：
 #   1. 服务端域名与公钥改为通过 GitHub Secrets 传入（CHUANYUE_SERVER_HOST / CHUANYUE_PUB_KEY），仓库内不存敏感常量
 #   2. 内置 api-server、enable-udp-punch=Y、direct-server=Y、4MB UDP 缓冲及自动硬编/并行 VP8 30fps 预设
@@ -255,7 +255,7 @@ jobs:
           python3 ./generate.py -f ../../rustdesk/ -o . -e ../../rustdesk/${APP_NAME}.exe
           popd
           mkdir -p ./out
-          mv ./target/release/rustdesk-portable-packer.exe ./out/${APP_NAME}-${UPSTREAM_TAG}-v18-x86_64.exe
+          mv ./target/release/rustdesk-portable-packer.exe ./out/${APP_NAME}-${UPSTREAM_TAG}-v19-x86_64.exe
       - uses: microsoft/setup-msbuild@6fb02220983dee41ce7ae257b6f4d8f9bf5ed4ce # v2
       - name: Build msi (可选，失败不影响 exe)
         continue-on-error: true
@@ -265,7 +265,7 @@ jobs:
           nuget restore msi.sln
           msbuild msi.sln -p:Configuration=Release -p:Platform=x64 /p:TargetVersion=Windows10
           $msi = Get-ChildItem ./Package/bin/*/Release/en-us/Package.msi | Select-Object -First 1
-          mv $msi.FullName ../../out/${{ env.APP_NAME }}-${{ env.UPSTREAM_TAG }}-v18-x86_64.msi
+          mv $msi.FullName ../../out/${{ env.APP_NAME }}-${{ env.UPSTREAM_TAG }}-v19-x86_64.msi
           popd
       - name: Build Pure Chinese Setup Wizard (Inno Setup + EasyTier)
         env:
@@ -326,20 +326,20 @@ jobs:
             throw "setup-easytier.ps1 failed PowerShell 5.1 syntax check ($($parseErrs.Count) errors)"
           }
           Write-Host "Injected installer runtime parameters (UTF-8 BOM + PS parse check PASSED, values suppressed)."
-          $clientExe = (Resolve-Path ("out\" + $env:APP_NAME + "-" + $env:UPSTREAM_TAG + "-v18-x86_64.exe")).Path
+          $clientExe = (Resolve-Path ("out\" + $env:APP_NAME + "-" + $env:UPSTREAM_TAG + "-v19-x86_64.exe")).Path
           $appIcon = (Resolve-Path "res\icon.ico").Path
           $outDir = (Resolve-Path "out").Path
           $issPath = (Resolve-Path "brand\installer\chuanyue-allinone.iss").Path
-          & $iscc "/DAPP_VERSION=1.5.3-v18" "/DCLIENT_EXE=$clientExe" "/DEASYTIER_DIR=$etDest" "/DAPP_ICON=$appIcon" "/DOUT_DIR=$outDir" $issPath
+          & $iscc "/DAPP_VERSION=1.5.3-v19" "/DCLIENT_EXE=$clientExe" "/DEASYTIER_DIR=$etDest" "/DAPP_ICON=$appIcon" "/DOUT_DIR=$outDir" $issPath
           if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit code $LASTEXITCODE" }
-          $setupExe = Join-Path $outDir ($env:APP_NAME + "-" + $env:UPSTREAM_TAG + "-v18-Setup.exe")
+          $setupExe = Join-Path $outDir ($env:APP_NAME + "-" + $env:UPSTREAM_TAG + "-v19-Setup.exe")
           if (-not (Test-Path $setupExe) -or ((Get-Item $setupExe).Length -lt 25MB)) { throw "Setup installer missing or too small" }
       - name: Checksums
         shell: bash
         run: cd out && sha256sum * | tee SHA256SUMS.txt
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: chuanyue-remote-v18-windows-x64
+          name: chuanyue-remote-v19-windows-x64
           retention-days: 7
           path: ./out
           if-no-files-found: error
@@ -475,9 +475,9 @@ jobs:
           popd
           mkdir -p out
           if [ "$ANDROID_CONTROLLER_ONLY" = "true" ]; then
-            APK_NAME="${APP_NAME}-${UPSTREAM_TAG}-v18-controller-aarch64.apk"
+            APK_NAME="${APP_NAME}-${UPSTREAM_TAG}-v19-controller-aarch64.apk"
           else
-            APK_NAME="${APP_NAME}-${UPSTREAM_TAG}-v18-aarch64.apk"
+            APK_NAME="${APP_NAME}-${UPSTREAM_TAG}-v19-aarch64.apk"
           fi
           mv flutter/build/app/outputs/flutter-apk/app-arm64-v8a-release.apk "out/${APK_NAME}"
           rm -f flutter/android/app/chuanyue-release.p12 flutter/android/key.properties
@@ -531,7 +531,7 @@ jobs:
           cd out && sha256sum * | tee SHA256SUMS.txt
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: ${{ inputs.android_controller_only && 'chuanyue-remote-v18-android-controller-arm64' || 'chuanyue-remote-v18-android-arm64' }}
+          name: ${{ inputs.android_controller_only && 'chuanyue-remote-v19-android-controller-arm64' || 'chuanyue-remote-v19-android-arm64' }}
           retention-days: 7
           path: ./out
           if-no-files-found: error

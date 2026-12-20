@@ -55,7 +55,7 @@ ANDROID_APP_ID = "com.chuanyue.remote"
 
 # 版本号自增基线：保留 Cargo.toml=1.5.3（维持协议与 MSI WiX 数字版本兼容），
 # 对 flutter/pubspec.yaml 注入 1.5.3-v<build_num>+<71+build_num>，同步到内置更新器
-CHUANYUE_BUILD = 18
+CHUANYUE_BUILD = 19
 UPSTREAM_BASE_VERSION = "1.5.3"
 UPSTREAM_PUBSPEC_BUILD = 71
 
@@ -101,7 +101,7 @@ def build_default_settings_block(host: str, relay: str, api_server: str, pub_key
         ("custom-rendezvous-server", host),
         ("key", pub_key),
         ("direct-server", "Y"),
-        ("ice-servers", f"stun:{host}:3478,stun:stun.miwifi.com:3478,stun:stun.chat.bilibili.com:3478,stun:stun.cloudflare.com:3478"),
+        ("ice-servers", f"stun:{host}:3478,stun:stun.hitv.com:3478,stun:stun.chat.bilibili.com:3478,stun:stun.cloudflare.com:3478"),
     ]
     if relay:
         entries.insert(1, ("relay-server", relay))
@@ -5973,7 +5973,7 @@ def apply_v10_performance_clean(src: Path):
     edit("libs/scrap/src/common/vpxcodec.rs", [
         ("""                c.rc_dropframe_thresh = 25;
                 c.g_threads = codec_thread_num(64) as _;""",
-         """                c.rc_dropframe_thresh = 20;
+         """                c.rc_dropframe_thresh = 0;
                 #[cfg(windows)]
                 {
                     let auto_t = codec_thread_num(64);
@@ -6082,10 +6082,12 @@ pub async fn new_direct_udp_for_unverified(
     edit("libs/scrap/src/common/vpxcodec.rs", [
         ("""                c.rc_end_usage = vpx_rc_mode::VPX_CBR;""",
          """                c.rc_end_usage = vpx_rc_mode::VPX_CBR;
-                // chuanyue v13: low-latency VBV window for software encode
-                c.rc_buf_initial_sz = 300;
-                c.rc_buf_optimal_sz = 450;
-                c.rc_buf_sz = 600;"""),
+                // chuanyue v19: wider VBV buffer + zero dropframe to prevent GT1030/SW VP8 stutter on fast scroll
+                c.rc_undershoot_pct = 85;
+                c.rc_overshoot_pct = 100;
+                c.rc_buf_initial_sz = 400;
+                c.rc_buf_optimal_sz = 800;
+                c.rc_buf_sz = 1200;"""),
         ("""                } else if config.codec == VpxVideoCodecId::VP8 {
                     // https://github.com/webmproject/libvpx/blob/972149cafeb71d6f08df89e91a0130d6a38c4b15/vpx/vp8cx.h#L172
                     // https://groups.google.com/a/webmproject.org/g/webm-discuss/c/DJhSrmfQ61M
@@ -6247,7 +6249,7 @@ def apply_v13_direct_and_encoder(src: Path, host: str):
 ];""",
          f"""static DEFAULT_ICE_SERVERS: [&str; 4] = [
     "stun:{rust_escape(host)}:3478",
-    "stun:stun.miwifi.com:3478",
+    "stun:stun.hitv.com:3478",
     "stun:stun.chat.bilibili.com:3478",
     "stun:stun.cloudflare.com:3478",
 ];"""),
@@ -6697,11 +6699,11 @@ pub fn session_prepare_retry_direct(session_id: SessionID) -> String {
             } else {
                 rtt / 2
             };""",
-         """            // chuanyue v16: floor udp_nat_wait at 200ms so mid-latency WAN links do not prematurely send udp_port=0
+         """            // chuanyue v19: floor udp_nat_wait at 280ms so mid-latency WAN links do not prematurely send udp_port=0
             let udp_nat_wait = if rtt < Self::TCP_RTT_PLAUSIBLE_MIN {
                 Self::UDP_NAT_TEST_GRACE
             } else {
-                (rtt / 2).max(Duration::from_millis(200))
+                (rtt / 2).max(Duration::from_millis(280))
             };"""),
         ("""        msg_out.set_punch_hole_request(PunchHoleRequest {""",
          """        log::info!(
@@ -6826,6 +6828,201 @@ def apply_v17_fix_reconnect_deadlock(src: Path):
     ], src)
 
 
+def apply_v19_p2p_and_smooth_encode(src: Path):
+    """v19：三档优先级 P2P 竞速（UDP/IPv6/WebRTC 优先于 Direct TCP 650ms）+ 放宽打洞超时 + 提升 1080P+ 基准码率。"""
+    # 1) src/client.rs：新增独立 race_transports_ranked（不改动原 race_transports_prefer_webrtc 签名）并放宽打洞等待窗口
+    edit("src/client.rs", [
+        ("""// A peer decides how many ICE candidates it sends, and the rendezvous route that carries them is""",
+         """/// chuanyue v19: race preferred UDP/IPv6/WebRTC transport against fallback Direct TCP/Relay.
+/// Rank: 2 = P2P non-TCP (UDP/KCP IPv4/IPv6 or WebRTC ICE), 1 = Direct TCP, 0 = Relay.
+async fn race_transports_ranked<'a, T: 'a>(
+    preferred_fut: BoxFuture<'a, ResultType<T>>,
+    others: Vec<BoxFuture<'a, ResultType<T>>>,
+    direct_tcp_hold_ms: u64,
+    relay_hold_ms: u64,
+    rank: impl Fn(&T) -> u8,
+) -> ResultType<T> {
+    let mut preferred_fut = Some(preferred_fut);
+    let mut others_fut = Some(select_ok(others));
+    let mut held: Option<(u8, T)> = None;
+    let mut preferred_err: Option<hbb_common::anyhow::Error> = None;
+    let mut others_err: Option<hbb_common::anyhow::Error> = None;
+    let window = tokio::time::sleep(Duration::from_millis(relay_hold_ms));
+    tokio::pin!(window);
+    let mut window_started = false;
+    loop {
+        tokio::select! {
+            res = async {
+                match preferred_fut.as_mut() {
+                    Some(fut) => fut.await,
+                    None => std::future::pending().await,
+                }
+            }, if preferred_fut.is_some() => {
+                preferred_fut = None;
+                match res {
+                    Ok(conn) => {
+                        let r = rank(&conn);
+                        if r >= 2 || others_fut.is_none() {
+                            return match held.take() {
+                                Some((hr, hc)) if hr > r => Ok(hc),
+                                _ => Ok(conn),
+                            };
+                        }
+                        let should_replace = match held.as_ref() {
+                            None => true,
+                            Some((hr, _)) => r > *hr,
+                        };
+                        if should_replace {
+                            let hold_ms = if r == 1 { direct_tcp_hold_ms } else { relay_hold_ms };
+                            held = Some((r, conn));
+                            window.as_mut().reset(Instant::now() + Duration::from_millis(hold_ms));
+                            window_started = true;
+                        }
+                    }
+                    Err(e) => {
+                        if let Some((hr, hc)) = held.take() {
+                            if others_fut.is_none() || hr >= 1 {
+                                return Ok(hc);
+                            }
+                            held = Some((hr, hc));
+                        }
+                        match others_err.take() {
+                            Some(oe) => {
+                                log::warn!("fallback leg also failed: {}", oe);
+                                return Err(e);
+                            }
+                            None if others_fut.is_none() => return Err(e),
+                            None => preferred_err = Some(e),
+                        }
+                    }
+                }
+            }
+            res = async {
+                match others_fut.as_mut() {
+                    Some(fut) => fut.await,
+                    None => std::future::pending().await,
+                }
+            }, if others_fut.is_some() => {
+                others_fut = None;
+                match res {
+                    Ok((conn, unfinished)) => {
+                        let r = rank(&conn);
+                        if r >= 2 {
+                            return Ok(conn);
+                        }
+                        if preferred_fut.is_none() && unfinished.is_empty() {
+                            return match held.take() {
+                                Some((hr, hc)) if hr > r => Ok(hc),
+                                _ => Ok(conn),
+                            };
+                        }
+                        let should_replace = match held.as_ref() {
+                            None => true,
+                            Some((hr, _)) => r > *hr,
+                        };
+                        if should_replace {
+                            let hold_ms = if r == 1 { direct_tcp_hold_ms } else { relay_hold_ms };
+                            held = Some((r, conn));
+                            window.as_mut().reset(Instant::now() + Duration::from_millis(hold_ms));
+                            window_started = true;
+                        }
+                        if !unfinished.is_empty() {
+                            others_fut = Some(select_ok(unfinished));
+                        }
+                    }
+                    Err(e) => match preferred_err.take() {
+                        Some(pe) => match held.take() {
+                            Some((_, hc)) => return Ok(hc),
+                            None => {
+                                log::warn!("preferred leg also failed: {}", pe);
+                                return Err(e);
+                            }
+                        },
+                        None if preferred_fut.is_none() => match held.take() {
+                            Some((_, hc)) => return Ok(hc),
+                            None => return Err(e),
+                        },
+                        None => others_err = Some(e),
+                    },
+                }
+            }
+            _ = &mut window, if window_started => {
+                if let Some((_, hc)) = held.take() {
+                    return Ok(hc);
+                }
+                window_started = false;
+            }
+        }
+    }
+}
+
+// A peer decides how many ICE candidates it sends, and the rendezvous route that carries them is"""),
+        ("""        if has_webrtc_offerer {
+            return race_transports_prefer_webrtc(
+                preferred_fut,
+                vec![fallback_fut],
+                Self::relay_fallback_delay_ms(),
+                |result| result.0 .1,
+            )
+            .await;
+        }
+        let connect_futures = vec![preferred_fut, fallback_fut];
+        match select_ok(connect_futures).await {
+            Ok(conn) => Ok((conn.0 .0, conn.0 .1, conn.0 .2)),
+            Err(e) => Err(e),
+        }""",
+         """        // chuanyue v19: give UDP/IPv6/WebRTC a 650ms preference window over Direct TCP and full window over Relay
+        let _ = has_webrtc_offerer;
+        return race_transports_ranked(
+            preferred_fut,
+            vec![fallback_fut],
+            650,
+            Self::relay_fallback_delay_ms(),
+            |result| {
+                if result.0 .1 {
+                    if result.0 .4 != "TCP" {
+                        2
+                    } else {
+                        1
+                    }
+                } else {
+                    0
+                }
+            },
+        )
+        .await;"""),
+        ("""    const RELAY_FALLBACK_DELAY_MS: u64 = 2500;""",
+         """    // chuanyue v19: give cross-ISP UDP/WebRTC punch extra time before settling on relay
+    const RELAY_FALLBACK_DELAY_MS: u64 = 3500;"""),
+        ("""    const UDP_NAT_TEST_GRACE: Duration = Duration::from_millis(400);""",
+         """    // chuanyue v19: wider NAT test grace for mobile/cross-ISP links
+    const UDP_NAT_TEST_GRACE: Duration = Duration::from_millis(500);"""),
+    ], src)
+
+    # 2) src/common.rs：放宽 punch_udp 跨运营商探测窗口至 4 秒（成功仍百毫秒级秒回）
+    edit("src/common.rs", [
+        ("""    const MAX_TIME: Duration = Duration::from_secs(3);""",
+         """    // chuanyue v19: allow 4s for cross-ISP/mobile NAT UDP hole opening
+    const MAX_TIME: Duration = Duration::from_secs(4);"""),
+    ], src)
+
+    # 3) libs/scrap/src/common/codec.rs：上调 1600x900+ 基准码率，消除 1080P 平衡画质 1388kbps 瓶颈
+    edit("libs/scrap/src/common/codec.rs", [
+        ("""        (1600, 900, 1500),   // HD+, 1440k pixels
+        (1920, 1080, 2073),  // 1080p, 2073k pixels
+        (2048, 1080, 2200),  // 2K DCI, 2211k pixels
+        (2560, 1440, 3000),  // 2K QHD, 3686k pixels
+        (3440, 1440, 4000),  // UWQHD, 4953k pixels
+        (3840, 2160, 5000),  // 4K UHD, 8294k pixels""",
+         """        (1600, 900, 2200),   // HD+, chuanyue v19
+        (1920, 1080, 3200),  // 1080p, chuanyue v19 (balanced ~2144kbps)
+        (2048, 1080, 3400),  // 2K DCI, chuanyue v19
+        (2560, 1440, 4500),  // 2K QHD, chuanyue v19
+        (3440, 1440, 5500),  // UWQHD, chuanyue v19
+        (3840, 2160, 7000),  // 4K UHD, chuanyue v19"""),
+    ], src)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--src", required=True, help="RustDesk 官方源码根目录")
@@ -6882,6 +7079,7 @@ def main():
     apply_v14_domain_migration(src, host, legacy_hosts=legacy_hosts)
     apply_v16_reconnect_and_punch(src)
     apply_v17_fix_reconnect_deadlock(src)
+    apply_v19_p2p_and_smooth_encode(src)
     if a.android_controller_only:
         apply_android_controller_only(src)
 
