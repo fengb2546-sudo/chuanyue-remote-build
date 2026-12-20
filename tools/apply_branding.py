@@ -55,7 +55,7 @@ ANDROID_APP_ID = "com.chuanyue.remote"
 
 # 版本号自增基线：保留 Cargo.toml=1.5.3（维持协议与 MSI WiX 数字版本兼容），
 # 对 flutter/pubspec.yaml 注入 1.5.3-v<build_num>+<71+build_num>，同步到内置更新器
-CHUANYUE_BUILD = 17
+CHUANYUE_BUILD = 18
 UPSTREAM_BASE_VERSION = "1.5.3"
 UPSTREAM_PUBSPEC_BUILD = 71
 
@@ -3451,7 +3451,1086 @@ class _ChuanyueMobileHomeTabState extends State<ChuanyueMobileHomeTab> {
         ))
     edit("flutter/lib/mobile/pages/home_page.dart", home_edits, src)
 
-    # 5) 生成手机远控画面 UU 风格 UI 组件（修复操作弹窗灰块、横屏防误触安全边距与单行紧凑键盘条）
+    # 5) 生成手机远控画面 UU 风格 UI 组件（v18：虚拟触控板 + 本地文本/语音与快捷指令 + 单手左右停靠侧栏 + 单设备偏好记忆）
+    mobile_prefs = r"""import 'dart:convert';
+
+import 'package:flutter_hbb/models/platform_model.dart';
+
+class ChuanyueRemotePreferences {
+  static const String keyTouchMode = 'cy_touch_mode';
+  static const String keyRailSide = 'cy_rail_side';
+  static const String keyTouchpadOpen = 'cy_touchpad_open';
+  static const String keyTouchpadSpeed = 'cy_touchpad_speed';
+  static const String keyQuickCommands = 'cy_quick_commands_v1';
+
+  static const List<String> defaultQuickCommands = [
+    '继续执行',
+    '检查报错并修复',
+    '总结当前进度',
+    '编译并验证',
+    '先别发布，等我确认',
+    '暂停操作',
+  ];
+
+  static String _getPeer(String peerId, String key) {
+    if (peerId.isEmpty) return '';
+    try {
+      return bind.mainGetPeerFlutterOptionSync(id: peerId, k: key);
+    } catch (_) {
+      return '';
+    }
+  }
+
+  static void _setPeer(String peerId, String key, String value) {
+    if (peerId.isEmpty) return;
+    try {
+      bind.mainSetPeerFlutterOptionSync(id: peerId, k: key, v: value);
+    } catch (_) {}
+  }
+
+  /// 返回 true=屏幕触控，false=鼠标指针，null=未设置
+  static bool? getTouchMode(String peerId) {
+    final v = _getPeer(peerId, keyTouchMode);
+    if (v == 'Y') return true;
+    if (v == 'N') return false;
+    return null;
+  }
+
+  static void setTouchMode(String peerId, bool isTouch) {
+    _setPeer(peerId, keyTouchMode, isTouch ? 'Y' : 'N');
+  }
+
+  /// 横屏工具栏停靠侧：true=左侧，false=右侧（默认）
+  static bool getRailDockLeft(String peerId) {
+    return _getPeer(peerId, keyRailSide) == 'left';
+  }
+
+  static void setRailDockLeft(String peerId, bool dockLeft) {
+    _setPeer(peerId, keyRailSide, dockLeft ? 'left' : 'right');
+  }
+
+  /// 竖屏虚拟触控板默认展开状态：未设置时默认 true
+  static bool getTouchpadOpen(String peerId) {
+    final v = _getPeer(peerId, keyTouchpadOpen);
+    if (v == 'N') return false;
+    return true;
+  }
+
+  static void setTouchpadOpen(String peerId, bool open) {
+    _setPeer(peerId, keyTouchpadOpen, open ? 'Y' : 'N');
+  }
+
+  /// 触控板灵敏度：0.8（精细）/ 1.2（标准，默认）/ 1.8（快速）
+  static double getTouchpadSpeed(String peerId) {
+    final raw = _getPeer(peerId, keyTouchpadSpeed);
+    final parsed = double.tryParse(raw);
+    if (parsed == null) return 1.2;
+    if (parsed <= 0.9) return 0.8;
+    if (parsed >= 1.6) return 1.8;
+    return 1.2;
+  }
+
+  static void setTouchpadSpeed(String peerId, double speed) {
+    _setPeer(peerId, keyTouchpadSpeed, speed.toStringAsFixed(1));
+  }
+
+  static List<String> getQuickCommands() {
+    try {
+      final raw = bind.mainGetLocalOption(key: keyQuickCommands);
+      if (raw.trim().isEmpty) return List<String>.from(defaultQuickCommands);
+      final decoded = jsonDecode(raw);
+      if (decoded is List) {
+        final items = decoded
+            .map((e) => e.toString().trim())
+            .where((e) => e.isNotEmpty)
+            .toList();
+        if (items.isNotEmpty) return items;
+      }
+    } catch (_) {}
+    return List<String>.from(defaultQuickCommands);
+  }
+
+  static void setQuickCommands(List<String> commands) {
+    final clean = commands
+        .map((e) => e.trim())
+        .where((e) => e.isNotEmpty)
+        .toList();
+    try {
+      bind.mainSetLocalOption(
+        key: keyQuickCommands,
+        value: jsonEncode(clean.isEmpty ? defaultQuickCommands : clean),
+      );
+    } catch (_) {}
+  }
+
+  static List<String> resetQuickCommands() {
+    final defaults = List<String>.from(defaultQuickCommands);
+    setQuickCommands(defaults);
+    return defaults;
+  }
+}
+"""
+    prefs_path = src / "flutter/lib/mobile/widgets/chuanyue_remote_preferences.dart"
+    prefs_path.parent.mkdir(parents=True, exist_ok=True)
+    if not prefs_path.exists() or prefs_path.read_text(encoding="utf-8") != mobile_prefs:
+        prefs_path.write_text(mobile_prefs, encoding="utf-8")
+        changed.append("flutter/lib/mobile/widgets/chuanyue_remote_preferences.dart")
+
+    mobile_touchpad = r"""import 'dart:math' as math;
+
+import 'package:flutter/material.dart';
+import 'package:flutter_hbb/models/input_model.dart';
+import 'package:flutter_hbb/models/model.dart';
+
+class ChuanyueVirtualTouchpad extends StatefulWidget {
+  final FFI ffi;
+  final double speed;
+  final ValueChanged<double> onSpeedChanged;
+  final VoidCallback onCollapse;
+
+  const ChuanyueVirtualTouchpad({
+    Key? key,
+    required this.ffi,
+    required this.speed,
+    required this.onSpeedChanged,
+    required this.onCollapse,
+  }) : super(key: key);
+
+  @override
+  State<ChuanyueVirtualTouchpad> createState() =>
+      _ChuanyueVirtualTouchpadState();
+}
+
+class _ChuanyueVirtualTouchpadState extends State<ChuanyueVirtualTouchpad> {
+  final Map<int, Offset> _pointers = {};
+  DateTime? _gestureStart;
+  double _totalMove = 0;
+  int _maxPointers = 0;
+  double _scrollAccum = 0;
+  double _stripScrollAccum = 0;
+  bool _dragLocked = false;
+  bool _leftPressed = false;
+  bool _rightPressed = false;
+
+  bool get _canInput =>
+      !widget.ffi.ffiModel.viewOnly && widget.ffi.ffiModel.keyboard;
+
+  String get _speedLabel {
+    if (widget.speed <= 0.9) return '精细 0.8x';
+    if (widget.speed >= 1.6) return '快速 1.8x';
+    return '标准 1.2x';
+  }
+
+  void _cycleSpeed() {
+    if (widget.speed <= 0.9) {
+      widget.onSpeedChanged(1.2);
+    } else if (widget.speed >= 1.6) {
+      widget.onSpeedChanged(0.8);
+    } else {
+      widget.onSpeedChanged(1.8);
+    }
+  }
+
+  @override
+  void dispose() {
+    // 防止离开页面或收起触控板时左键卡死
+    if (_dragLocked || _leftPressed) {
+      try {
+        widget.ffi.inputModel.tapUp(MouseButtons.left);
+      } catch (_) {}
+      _dragLocked = false;
+      _leftPressed = false;
+    }
+    super.dispose();
+  }
+
+  void _ensureCursorInitialized() {
+    final pos = widget.ffi.cursorModel.offset;
+    if (pos.dx < -1000 || pos.dy < -1000) {
+      widget.ffi.cursorModel.reset();
+    }
+  }
+
+  void _toggleDragLock() {
+    if (!_canInput) return;
+    setState(() {
+      _dragLocked = !_dragLocked;
+    });
+    if (_dragLocked) {
+      widget.ffi.inputModel.tapDown(MouseButtons.left);
+    } else {
+      widget.ffi.inputModel.tapUp(MouseButtons.left);
+    }
+  }
+
+  void _onPadPointerDown(PointerDownEvent e) {
+    if (_pointers.isEmpty) {
+      _gestureStart = DateTime.now();
+      _totalMove = 0;
+      _maxPointers = 0;
+      _scrollAccum = 0;
+    }
+    _pointers[e.pointer] = e.localPosition;
+    if (_pointers.length > _maxPointers) {
+      _maxPointers = _pointers.length;
+    }
+  }
+
+  void _onPadPointerMove(PointerMoveEvent e) {
+    final prev = _pointers[e.pointer];
+    if (prev == null) return;
+    final delta = e.localPosition - prev;
+    _pointers[e.pointer] = e.localPosition;
+    _totalMove += delta.distance;
+
+    if (!_canInput) return;
+
+    if (_pointers.length == 1 && _maxPointers == 1) {
+      _ensureCursorInitialized();
+      // 轻度速度曲线：慢速精细，快速扫动 1.4x 加速
+      final accel = delta.distance > 12.0 ? 1.4 : 1.0;
+      final mult = widget.speed * accel;
+      widget.ffi.cursorModel.updatePan(
+        Offset(delta.dx * mult, delta.dy * mult),
+        Offset.zero,
+        false,
+      );
+    } else if (_pointers.length >= 2) {
+      _scrollAccum += delta.dy / math.max(1, _pointers.length);
+      const threshold = 14.0;
+      while (_scrollAccum.abs() >= threshold) {
+        final step = _scrollAccum > 0 ? 1 : -1;
+        _scrollAccum -= step * threshold;
+        widget.ffi.inputModel.scroll(step);
+      }
+    }
+  }
+
+  void _onPadPointerUp(PointerEvent e) {
+    _pointers.remove(e.pointer);
+    if (_pointers.isNotEmpty) return;
+
+    final start = _gestureStart;
+    _gestureStart = null;
+    if (!_canInput || start == null) return;
+
+    final elapsedMs = DateTime.now().difference(start).inMilliseconds;
+    if (_maxPointers == 1 && elapsedMs < 220 && _totalMove < 10.0) {
+      if (_dragLocked) {
+        setState(() => _dragLocked = false);
+        widget.ffi.inputModel.tapUp(MouseButtons.left);
+      } else {
+        widget.ffi.inputModel.tap(MouseButtons.left);
+      }
+    } else if (_maxPointers == 2 && elapsedMs < 260 && _totalMove < 14.0) {
+      widget.ffi.inputModel.tap(MouseButtons.right);
+    }
+  }
+
+  void _onStripMove(PointerMoveEvent e) {
+    if (!_canInput) return;
+    _stripScrollAccum += e.delta.dy;
+    const threshold = 14.0;
+    while (_stripScrollAccum.abs() >= threshold) {
+      final step = _stripScrollAccum > 0 ? 1 : -1;
+      _stripScrollAccum -= step * threshold;
+      widget.ffi.inputModel.scroll(step);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final screenH = MediaQuery.of(context).size.height;
+    final padHeight = math.min(228.0, math.max(168.0, screenH * 0.27));
+
+    return Container(
+      height: padHeight,
+      decoration: const BoxDecoration(
+        color: Color(0xF00E121B),
+        border: Border(
+          top: BorderSide(color: Color(0x2BFFFFFF), width: 0.8),
+        ),
+      ),
+      child: Column(
+        children: [
+          // 顶部控制条（32px）
+          SizedBox(
+            height: 32,
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 10),
+              child: Row(
+                children: [
+                  const Icon(Icons.mouse_outlined,
+                      size: 14, color: Color(0xFF94A3B8)),
+                  const SizedBox(width: 5),
+                  const Text(
+                    '虚拟触控板',
+                    style: TextStyle(
+                      color: Color(0xFFCBD5E1),
+                      fontSize: 11.5,
+                      fontWeight: FontWeight.w500,
+                    ),
+                  ),
+                  const SizedBox(width: 6),
+                  const Expanded(
+                    child: Text(
+                      '单指移鼠·双指滚屏/右键',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        color: Color(0xFF64748B),
+                        fontSize: 10,
+                      ),
+                    ),
+                  ),
+                  InkWell(
+                    onTap: _cycleSpeed,
+                    borderRadius: BorderRadius.circular(999),
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 8, vertical: 3),
+                      decoration: BoxDecoration(
+                        color: const Color(0xFF1F2737),
+                        borderRadius: BorderRadius.circular(999),
+                        border: Border.all(
+                            color: const Color(0xFF334155), width: 0.7),
+                      ),
+                      child: Text(
+                        _speedLabel,
+                        style: const TextStyle(
+                          color: Color(0xFF93C5FD),
+                          fontSize: 10.5,
+                          fontWeight: FontWeight.w500,
+                        ),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 4),
+                  InkWell(
+                    onTap: widget.onCollapse,
+                    borderRadius: BorderRadius.circular(8),
+                    child: const Padding(
+                      padding: EdgeInsets.all(3),
+                      child: Icon(
+                        Icons.keyboard_arrow_down_rounded,
+                        color: Color(0xFF94A3B8),
+                        size: 20,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          // 中间主触控区 + 右侧独立滚轮滑条
+          Expanded(
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(8, 2, 8, 6),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: Listener(
+                      behavior: HitTestBehavior.opaque,
+                      onPointerDown: _onPadPointerDown,
+                      onPointerMove: _onPadPointerMove,
+                      onPointerUp: _onPadPointerUp,
+                      onPointerCancel: _onPadPointerUp,
+                      child: Container(
+                        decoration: BoxDecoration(
+                          color: const Color(0xFF161C29),
+                          borderRadius: BorderRadius.circular(12),
+                          border: Border.all(
+                            color: _dragLocked
+                                ? const Color(0xFF3B82F6)
+                                : const Color(0xFF283246),
+                            width: _dragLocked ? 1.2 : 0.8,
+                          ),
+                        ),
+                        child: Center(
+                          child: Column(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(
+                                _dragLocked
+                                    ? Icons.open_with_rounded
+                                    : Icons.touch_app_outlined,
+                                color: _dragLocked
+                                    ? const Color(0xFF60A5FA)
+                                    : const Color(0xFF334155),
+                                size: 22,
+                              ),
+                              const SizedBox(height: 3),
+                              Text(
+                                _dragLocked
+                                    ? '拖动锁已开启 · 滑动可框选/拖拽窗口'
+                                    : '单指移动光标 · 轻点左键',
+                                style: TextStyle(
+                                  color: _dragLocked
+                                      ? const Color(0xFF93C5FD)
+                                      : const Color(0xFF475569),
+                                  fontSize: 10.5,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 6),
+                  SizedBox(
+                    width: 36,
+                    child: Listener(
+                      behavior: HitTestBehavior.opaque,
+                      onPointerDown: (_) => _stripScrollAccum = 0,
+                      onPointerMove: _onStripMove,
+                      child: Container(
+                        decoration: BoxDecoration(
+                          color: const Color(0xFF1A2233),
+                          borderRadius: BorderRadius.circular(10),
+                          border: Border.all(
+                            color: const Color(0xFF2A354B),
+                            width: 0.8,
+                          ),
+                        ),
+                        child: const Column(
+                          mainAxisAlignment: MainAxisAlignment.center,
+                          children: [
+                            Icon(Icons.keyboard_arrow_up_rounded,
+                                color: Color(0xFF64748B), size: 16),
+                            SizedBox(height: 2),
+                            Text(
+                              '滚\n轮',
+                              textAlign: TextAlign.center,
+                              style: TextStyle(
+                                color: Color(0xFF94A3B8),
+                                fontSize: 10,
+                                height: 1.25,
+                              ),
+                            ),
+                            SizedBox(height: 2),
+                            Icon(Icons.keyboard_arrow_down_rounded,
+                                color: Color(0xFF64748B), size: 16),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          // 底部独立按键栏（40px）
+          SizedBox(
+            height: 40,
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(8, 0, 8, 6),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: GestureDetector(
+                      onTapDown: (_) {
+                        if (!_canInput) return;
+                        setState(() => _leftPressed = true);
+                        widget.ffi.inputModel.tapDown(MouseButtons.left);
+                      },
+                      onTapUp: (_) {
+                        if (!_canInput) return;
+                        setState(() => _leftPressed = false);
+                        widget.ffi.inputModel.tapUp(MouseButtons.left);
+                      },
+                      onTapCancel: () {
+                        if (!_leftPressed) return;
+                        setState(() => _leftPressed = false);
+                        widget.ffi.inputModel.tapUp(MouseButtons.left);
+                      },
+                      child: Container(
+                        alignment: Alignment.center,
+                        decoration: BoxDecoration(
+                          color: _leftPressed
+                              ? const Color(0xFF2563EB)
+                              : const Color(0xFF222B3C),
+                          borderRadius: BorderRadius.circular(9),
+                          border: Border.all(
+                            color: const Color(0xFF334155),
+                            width: 0.7,
+                          ),
+                        ),
+                        child: const Text(
+                          '左键',
+                          style: TextStyle(
+                            color: Colors.white,
+                            fontSize: 12,
+                            fontWeight: FontWeight.w500,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 6),
+                  Expanded(
+                    child: InkWell(
+                      onTap: _toggleDragLock,
+                      borderRadius: BorderRadius.circular(9),
+                      child: Container(
+                        alignment: Alignment.center,
+                        decoration: BoxDecoration(
+                          color: _dragLocked
+                              ? const Color(0xFF2563EB)
+                              : const Color(0xFF222B3C),
+                          borderRadius: BorderRadius.circular(9),
+                          border: Border.all(
+                            color: _dragLocked
+                                ? const Color(0xFF60A5FA)
+                                : const Color(0xFF334155),
+                            width: _dragLocked ? 1.0 : 0.7,
+                          ),
+                        ),
+                        child: Row(
+                          mainAxisAlignment: MainAxisAlignment.center,
+                          children: [
+                            Icon(
+                              _dragLocked
+                                  ? Icons.lock_rounded
+                                  : Icons.lock_open_rounded,
+                              size: 13,
+                              color: Colors.white,
+                            ),
+                            const SizedBox(width: 4),
+                            Text(
+                              _dragLocked ? '已锁左键' : '拖动锁',
+                              style: const TextStyle(
+                                color: Colors.white,
+                                fontSize: 12,
+                                fontWeight: FontWeight.w500,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 6),
+                  Expanded(
+                    child: GestureDetector(
+                      onTapDown: (_) {
+                        if (!_canInput) return;
+                        setState(() => _rightPressed = true);
+                      },
+                      onTapUp: (_) {
+                        if (!_canInput) return;
+                        setState(() => _rightPressed = false);
+                        widget.ffi.inputModel.tap(MouseButtons.right);
+                      },
+                      onTapCancel: () {
+                        if (_rightPressed) {
+                          setState(() => _rightPressed = false);
+                        }
+                      },
+                      child: Container(
+                        alignment: Alignment.center,
+                        decoration: BoxDecoration(
+                          color: _rightPressed
+                              ? const Color(0xFF2563EB)
+                              : const Color(0xFF222B3C),
+                          borderRadius: BorderRadius.circular(9),
+                          border: Border.all(
+                            color: const Color(0xFF334155),
+                            width: 0.7,
+                          ),
+                        ),
+                        child: const Text(
+                          '右键',
+                          style: TextStyle(
+                            color: Colors.white,
+                            fontSize: 12,
+                            fontWeight: FontWeight.w500,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+"""
+    touchpad_path = src / "flutter/lib/mobile/widgets/chuanyue_touchpad.dart"
+    touchpad_path.parent.mkdir(parents=True, exist_ok=True)
+    if not touchpad_path.exists() or touchpad_path.read_text(encoding="utf-8") != mobile_touchpad:
+        touchpad_path.write_text(mobile_touchpad, encoding="utf-8")
+        changed.append("flutter/lib/mobile/widgets/chuanyue_touchpad.dart")
+
+    mobile_text_sender = r"""import 'package:flutter/material.dart';
+import 'package:flutter_hbb/common.dart';
+import 'package:flutter_hbb/models/model.dart';
+import 'package:flutter_hbb/models/platform_model.dart';
+
+import 'chuanyue_remote_preferences.dart';
+
+void showChuanyueTextSenderSheet({
+  required BuildContext context,
+  required FFI ffi,
+  required SessionID sessionId,
+  required void Function(String keyName) onInputKey,
+  required void Function(String keyName, {bool ctrl, bool alt, bool command})
+      onSendCombo,
+}) {
+  showModalBottomSheet<void>(
+    context: context,
+    isScrollControlled: true,
+    backgroundColor: Colors.transparent,
+    builder: (ctx) => _ChuanyueTextSenderSheet(
+      ffi: ffi,
+      sessionId: sessionId,
+      onInputKey: onInputKey,
+      onSendCombo: onSendCombo,
+    ),
+  );
+}
+
+class _ChuanyueTextSenderSheet extends StatefulWidget {
+  final FFI ffi;
+  final SessionID sessionId;
+  final void Function(String keyName) onInputKey;
+  final void Function(String keyName, {bool ctrl, bool alt, bool command})
+      onSendCombo;
+
+  const _ChuanyueTextSenderSheet({
+    Key? key,
+    required this.ffi,
+    required this.sessionId,
+    required this.onInputKey,
+    required this.onSendCombo,
+  }) : super(key: key);
+
+  @override
+  State<_ChuanyueTextSenderSheet> createState() =>
+      _ChuanyueTextSenderSheetState();
+}
+
+class _ChuanyueTextSenderSheetState extends State<_ChuanyueTextSenderSheet> {
+  final TextEditingController _controller = TextEditingController();
+  final FocusNode _focusNode = FocusNode();
+  List<String> _commands = [];
+  bool _sending = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _commands = ChuanyueRemotePreferences.getQuickCommands();
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    _focusNode.dispose();
+    super.dispose();
+  }
+
+  Future<void> _sendText({required bool pressEnter}) async {
+    final text = _controller.text;
+    if (text.trim().isEmpty && !pressEnter) {
+      showToast('请先输入文字或点选快捷指令');
+      return;
+    }
+    if (!widget.ffi.ffiModel.keyboard || widget.ffi.ffiModel.viewOnly) {
+      showToast('当前会话无键盘输入权限');
+      return;
+    }
+    if (_sending) return;
+    setState(() => _sending = true);
+    try {
+      if (text.isNotEmpty) {
+        final lines = text.replaceAll('\r\n', '\n').replaceAll('\r', '\n').split('\n');
+        for (int i = 0; i < lines.length; i++) {
+          if (lines[i].isNotEmpty) {
+            await bind.sessionInputString(
+              sessionId: widget.sessionId,
+              value: lines[i],
+            );
+          }
+          if (i < lines.length - 1) {
+            // 多行之间使用 Shift+Enter 换行，避免误提前提交
+            await bind.sessionInputKey(
+              sessionId: widget.sessionId,
+              name: 'VK_RETURN',
+              down: false,
+              press: true,
+              alt: false,
+              ctrl: false,
+              shift: true,
+              command: false,
+            );
+            await Future.delayed(const Duration(milliseconds: 25));
+          }
+        }
+      }
+      if (pressEnter) {
+        await Future.delayed(const Duration(milliseconds: 60));
+        widget.onInputKey('VK_RETURN');
+      }
+      _controller.clear();
+      showToast(pressEnter ? '已发送并回车' : '已发送文字');
+    } catch (e) {
+      showToast('发送失败：$e');
+    } finally {
+      if (mounted) {
+        setState(() => _sending = false);
+      }
+    }
+  }
+
+  Future<void> _openManageCommands() async {
+    final addCtrl = TextEditingController();
+    await showDialog<void>(
+      context: context,
+      builder: (dCtx) {
+        return StatefulBuilder(
+          builder: (dCtx, setDialogState) {
+            return AlertDialog(
+              backgroundColor: const Color(0xFF1E2430),
+              title: const Text(
+                '管理快捷指令',
+                style: TextStyle(color: Colors.white, fontSize: 16),
+              ),
+              content: SizedBox(
+                width: double.maxFinite,
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Row(
+                      children: [
+                        Expanded(
+                          child: TextField(
+                            controller: addCtrl,
+                            style: const TextStyle(
+                                color: Colors.white, fontSize: 13.5),
+                            decoration: InputDecoration(
+                              hintText: '输入新指令（如：再检查一遍）',
+                              hintStyle: const TextStyle(
+                                  color: Color(0xFF64748B), fontSize: 12.5),
+                              filled: true,
+                              fillColor: const Color(0xFF121620),
+                              isDense: true,
+                              contentPadding: const EdgeInsets.symmetric(
+                                  horizontal: 10, vertical: 10),
+                              border: OutlineInputBorder(
+                                borderRadius: BorderRadius.circular(8),
+                                borderSide: BorderSide.none,
+                              ),
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        ElevatedButton(
+                          style: ElevatedButton.styleFrom(
+                            backgroundColor: const Color(0xFF2563EB),
+                            foregroundColor: Colors.white,
+                            padding: const EdgeInsets.symmetric(
+                                horizontal: 12, vertical: 10),
+                          ),
+                          onPressed: () {
+                            final v = addCtrl.text.trim();
+                            if (v.isEmpty) return;
+                            if (!_commands.contains(v)) {
+                              _commands.add(v);
+                              ChuanyueRemotePreferences.setQuickCommands(
+                                  _commands);
+                              setDialogState(() {});
+                              setState(() {});
+                            }
+                            addCtrl.clear();
+                          },
+                          child: const Text('添加'),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 10),
+                    ConstrainedBox(
+                      constraints: const BoxConstraints(maxHeight: 220),
+                      child: ListView.builder(
+                        shrinkWrap: true,
+                        itemCount: _commands.length,
+                        itemBuilder: (_, idx) {
+                          final item = _commands[idx];
+                          return ListTile(
+                            dense: true,
+                            contentPadding: EdgeInsets.zero,
+                            title: Text(
+                              item,
+                              style: const TextStyle(
+                                  color: Color(0xFFE2E8F0), fontSize: 13),
+                            ),
+                            trailing: IconButton(
+                              icon: const Icon(Icons.delete_outline,
+                                  color: Color(0xFFF87171), size: 18),
+                              onPressed: () {
+                                _commands.removeAt(idx);
+                                ChuanyueRemotePreferences.setQuickCommands(
+                                    _commands);
+                                setDialogState(() {});
+                                setState(() {});
+                              },
+                            ),
+                          );
+                        },
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              actions: [
+                TextButton(
+                  onPressed: () {
+                    final defaults =
+                        ChuanyueRemotePreferences.resetQuickCommands();
+                    setDialogState(() => _commands = defaults);
+                    setState(() => _commands = defaults);
+                  },
+                  child: const Text('恢复默认'),
+                ),
+                ElevatedButton(
+                  onPressed: () => Navigator.of(dCtx).pop(),
+                  child: const Text('完成'),
+                ),
+              ],
+            );
+          },
+        );
+      },
+    );
+    addCtrl.dispose();
+  }
+
+  void _fillCommand(String cmd) {
+    _controller.text = cmd;
+    _controller.selection = TextSelection.fromPosition(
+      TextPosition(offset: _controller.text.length),
+    );
+    _focusNode.requestFocus();
+  }
+
+  Widget _miniChip(String label, VoidCallback onTap) {
+    return ActionChip(
+      backgroundColor: const Color(0xFF252C3B),
+      side: const BorderSide(color: Color(0xFF394256), width: 0.7),
+      visualDensity: VisualDensity.compact,
+      label: Text(
+        label,
+        style: const TextStyle(color: Color(0xFFE2E8F0), fontSize: 11.5),
+      ),
+      onPressed: onTap,
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final bottomInset = MediaQuery.of(context).viewInsets.bottom;
+    return Padding(
+      padding: EdgeInsets.only(bottom: bottomInset),
+      child: SafeArea(
+        top: false,
+        child: Container(
+          decoration: const BoxDecoration(
+            color: Color(0xFF171B24),
+            borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
+            border: Border(
+              top: BorderSide(color: Color(0x28FFFFFF), width: 0.8),
+            ),
+          ),
+          padding: const EdgeInsets.fromLTRB(16, 10, 16, 14),
+          child: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Center(
+                  child: Container(
+                    width: 38,
+                    height: 4,
+                    margin: const EdgeInsets.only(bottom: 10),
+                    decoration: BoxDecoration(
+                      color: const Color(0xFF475569),
+                      borderRadius: BorderRadius.circular(2),
+                    ),
+                  ),
+                ),
+                Row(
+                  children: [
+                    const Icon(Icons.auto_awesome_rounded,
+                        size: 18, color: Color(0xFF60A5FA)),
+                    const SizedBox(width: 6),
+                    const Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            '快捷指令与语音输入',
+                            style: TextStyle(
+                              color: Colors.white,
+                              fontSize: 15,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                          Text(
+                            '点输入法话筒可直接语音转文字（零额外权限）',
+                            style: TextStyle(
+                              color: Color(0xFF94A3B8),
+                              fontSize: 11,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                    TextButton.icon(
+                      onPressed: _openManageCommands,
+                      icon: const Icon(Icons.edit_note_rounded, size: 17),
+                      label: const Text('管理指令', style: TextStyle(fontSize: 12)),
+                      style: TextButton.styleFrom(
+                        foregroundColor: const Color(0xFF93C5FD),
+                        padding: const EdgeInsets.symmetric(horizontal: 6),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 10),
+                Wrap(
+                  spacing: 6,
+                  runSpacing: 4,
+                  children: _commands.map((cmd) {
+                    return GestureDetector(
+                      onLongPress: () {
+                        setState(() {
+                          _commands.remove(cmd);
+                          ChuanyueRemotePreferences.setQuickCommands(_commands);
+                        });
+                        showToast('已删除指令：$cmd');
+                      },
+                      child: ActionChip(
+                        backgroundColor: const Color(0xFF232B3B),
+                        side: const BorderSide(
+                            color: Color(0xFF334155), width: 0.8),
+                        visualDensity: VisualDensity.compact,
+                        label: Text(
+                          cmd,
+                          style: const TextStyle(
+                            color: Color(0xFFE2E8F0),
+                            fontSize: 12,
+                          ),
+                        ),
+                        onPressed: () => _fillCommand(cmd),
+                      ),
+                    );
+                  }).toList(),
+                ),
+                const SizedBox(height: 10),
+                TextField(
+                  controller: _controller,
+                  focusNode: _focusNode,
+                  autofocus: true,
+                  minLines: 2,
+                  maxLines: 4,
+                  textInputAction: TextInputAction.newline,
+                  style: const TextStyle(color: Colors.white, fontSize: 14),
+                  decoration: InputDecoration(
+                    hintText: '在此输入要发给电脑的文字或 AI 指令…\n点击上方快捷芯片可一键填入修改',
+                    hintStyle: const TextStyle(
+                        color: Color(0xFF64748B), fontSize: 12.5),
+                    filled: true,
+                    fillColor: const Color(0xFF0F131B),
+                    contentPadding: const EdgeInsets.all(12),
+                    border: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(12),
+                      borderSide:
+                          const BorderSide(color: Color(0xFF334155), width: 0.8),
+                    ),
+                    enabledBorder: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(12),
+                      borderSide:
+                          const BorderSide(color: Color(0xFF334155), width: 0.8),
+                    ),
+                    focusedBorder: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(12),
+                      borderSide:
+                          const BorderSide(color: Color(0xFF3B82F6), width: 1.2),
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 10),
+                Row(
+                  children: [
+                    Expanded(
+                      child: OutlinedButton.icon(
+                        onPressed: _sending
+                            ? null
+                            : () => _sendText(pressEnter: false),
+                        icon: const Icon(Icons.send_outlined, size: 16),
+                        label: const Text('发送文字'),
+                        style: OutlinedButton.styleFrom(
+                          foregroundColor: Colors.white,
+                          side: const BorderSide(color: Color(0xFF475569)),
+                          padding: const EdgeInsets.symmetric(vertical: 11),
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(10),
+                          ),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: ElevatedButton.icon(
+                        onPressed: _sending
+                            ? null
+                            : () => _sendText(pressEnter: true),
+                        icon: const Icon(Icons.keyboard_return_rounded,
+                            size: 16),
+                        label: const Text('发送并回车'),
+                        style: ElevatedButton.styleFrom(
+                          backgroundColor: const Color(0xFF2563EB),
+                          foregroundColor: Colors.white,
+                          padding: const EdgeInsets.symmetric(vertical: 11),
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(10),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 8),
+                Wrap(
+                  spacing: 6,
+                  runSpacing: 4,
+                  children: [
+                    _miniChip('仅发回车', () => widget.onInputKey('VK_RETURN')),
+                    _miniChip('Ctrl+V 粘贴',
+                        () => widget.onSendCombo('VK_V', ctrl: true)),
+                    _miniChip('Ctrl+C 中断',
+                        () => widget.onSendCombo('VK_C', ctrl: true)),
+                    _miniChip('Esc', () => widget.onInputKey('VK_ESCAPE')),
+                  ],
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+"""
+    text_sender_path = src / "flutter/lib/mobile/widgets/chuanyue_text_sender.dart"
+    text_sender_path.parent.mkdir(parents=True, exist_ok=True)
+    if not text_sender_path.exists() or text_sender_path.read_text(encoding="utf-8") != mobile_text_sender:
+        text_sender_path.write_text(mobile_text_sender, encoding="utf-8")
+        changed.append("flutter/lib/mobile/widgets/chuanyue_text_sender.dart")
+
     mobile_ui = r"""import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
@@ -3461,9 +4540,13 @@ import 'package:flutter_hbb/models/model.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
 import 'package:get/get.dart';
 
+import 'chuanyue_remote_preferences.dart';
+
 class ChuanyuePortraitBottomBar extends StatelessWidget {
   final FFI ffi;
-  final VoidCallback onShowAllWindows;
+  final bool touchpadVisible;
+  final VoidCallback onOpenTextSender;
+  final VoidCallback onToggleTouchpad;
   final VoidCallback onShowDesktop;
   final VoidCallback onOpenKeyboard;
   final VoidCallback onOpenDrawer;
@@ -3471,7 +4554,9 @@ class ChuanyuePortraitBottomBar extends StatelessWidget {
   const ChuanyuePortraitBottomBar({
     Key? key,
     required this.ffi,
-    required this.onShowAllWindows,
+    required this.touchpadVisible,
+    required this.onOpenTextSender,
+    required this.onToggleTouchpad,
     required this.onShowDesktop,
     required this.onOpenKeyboard,
     required this.onOpenDrawer,
@@ -3491,28 +4576,38 @@ class ChuanyuePortraitBottomBar extends StatelessWidget {
           height: 58,
           child: Row(
             children: [
-              if (!ffi.ffiModel.isPeerAndroid && canInput) ...[
+              if (canInput)
                 Expanded(
                   child: _item(
-                    icon: Icons.view_carousel_outlined,
-                    label: '展示所有窗口',
-                    onTap: onShowAllWindows,
+                    icon: Icons.auto_awesome_rounded,
+                    label: '指令',
+                    color: const Color(0xFF93C5FD),
+                    onTap: onOpenTextSender,
                   ),
                 ),
+              if (!ffi.ffiModel.isPeerAndroid && canInput)
                 Expanded(
                   child: _item(
-                    icon: Icons.desktop_windows_outlined,
-                    label: '显示桌面',
-                    onTap: onShowDesktop,
+                    icon: Icons.mouse_outlined,
+                    label: '触控板',
+                    active: touchpadVisible,
+                    onTap: onToggleTouchpad,
                   ),
                 ),
-              ],
               if (canInput)
                 Expanded(
                   child: _item(
                     icon: Icons.keyboard_alt_outlined,
                     label: '键盘',
                     onTap: onOpenKeyboard,
+                  ),
+                ),
+              if (!ffi.ffiModel.isPeerAndroid && canInput)
+                Expanded(
+                  child: _item(
+                    icon: Icons.desktop_windows_outlined,
+                    label: '桌面',
+                    onTap: onShowDesktop,
                   ),
                 ),
               Expanded(
@@ -3533,19 +4628,26 @@ class ChuanyuePortraitBottomBar extends StatelessWidget {
     required IconData icon,
     required String label,
     required VoidCallback onTap,
+    bool active = false,
+    Color? color,
   }) {
+    final fg = active ? const Color(0xFF60A5FA) : (color ?? Colors.white);
     return InkWell(
       onTap: onTap,
       child: Column(
         mainAxisAlignment: MainAxisAlignment.center,
         children: [
-          Icon(icon, color: Colors.white, size: 21),
+          Icon(icon, color: fg, size: 20),
           const SizedBox(height: 3),
           Text(
             label,
             maxLines: 1,
             overflow: TextOverflow.ellipsis,
-            style: const TextStyle(color: Color(0xFFE2E8F0), fontSize: 10.5),
+            style: TextStyle(
+              color: active ? const Color(0xFF60A5FA) : const Color(0xFFE2E8F0),
+              fontSize: 10.5,
+              fontWeight: active ? FontWeight.w600 : FontWeight.normal,
+            ),
           ),
         ],
       ),
@@ -3556,9 +4658,11 @@ class ChuanyuePortraitBottomBar extends StatelessWidget {
 class ChuanyueLandscapeRightRail extends StatelessWidget {
   final FFI ffi;
   final bool expanded;
+  final bool dockLeft;
   final VoidCallback onToggleExpand;
   final VoidCallback onRotateScreen;
   final VoidCallback onOpenDrawer;
+  final VoidCallback onOpenTextSender;
   final VoidCallback onOpenKeyboard;
   final VoidCallback onShowDesktop;
   final VoidCallback onShowAllWindows;
@@ -3567,9 +4671,11 @@ class ChuanyueLandscapeRightRail extends StatelessWidget {
     Key? key,
     required this.ffi,
     required this.expanded,
+    required this.dockLeft,
     required this.onToggleExpand,
     required this.onRotateScreen,
     required this.onOpenDrawer,
+    required this.onOpenTextSender,
     required this.onOpenKeyboard,
     required this.onShowDesktop,
     required this.onShowAllWindows,
@@ -3577,12 +4683,20 @@ class ChuanyueLandscapeRightRail extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final rightInset = math.max(MediaQuery.of(context).viewPadding.right, 18.0) + 10.0;
+    final vp = MediaQuery.of(context).viewPadding;
+    final sideInset =
+        math.max(dockLeft ? vp.left : vp.right, 18.0) + 10.0;
+    final edgePad = dockLeft
+        ? EdgeInsets.only(left: sideInset, top: 8, bottom: 8)
+        : EdgeInsets.only(right: sideInset, top: 8, bottom: 8);
+
     if (!expanded) {
       return Align(
-        alignment: Alignment.topRight,
+        alignment: dockLeft ? Alignment.topLeft : Alignment.topRight,
         child: Padding(
-          padding: EdgeInsets.only(top: 16, right: rightInset),
+          padding: dockLeft
+              ? EdgeInsets.only(top: 16, left: sideInset)
+              : EdgeInsets.only(top: 16, right: sideInset),
           child: Material(
             color: Colors.transparent,
             child: InkWell(
@@ -3614,9 +4728,9 @@ class ChuanyueLandscapeRightRail extends StatelessWidget {
 
     final canInput = !isWebDesktop && !ffi.ffiModel.viewOnly && ffi.ffiModel.keyboard;
     return Align(
-      alignment: Alignment.centerRight,
+      alignment: dockLeft ? Alignment.centerLeft : Alignment.centerRight,
       child: Padding(
-        padding: EdgeInsets.only(right: rightInset, top: 8, bottom: 8),
+        padding: edgePad,
         child: Material(
           color: Colors.transparent,
           child: Container(
@@ -3639,6 +4753,9 @@ class ChuanyueLandscapeRightRail extends StatelessWidget {
                 mainAxisSize: MainAxisSize.min,
                 children: [
                   _railBtn(Icons.tune_rounded, '操作', onOpenDrawer),
+                  if (canInput)
+                    _railBtn(Icons.auto_awesome_rounded, '指令', onOpenTextSender,
+                        color: const Color(0xFF93C5FD)),
                   _railBtn(Icons.screen_rotation_rounded, '旋转', onRotateScreen,
                       color: Colors.lightBlueAccent),
                   if (canInput)
@@ -3651,14 +4768,19 @@ class ChuanyueLandscapeRightRail extends StatelessWidget {
                   InkWell(
                     onTap: onToggleExpand,
                     borderRadius: BorderRadius.circular(10),
-                    child: const Padding(
-                      padding: EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 10, vertical: 6),
                       child: Column(
                         mainAxisSize: MainAxisSize.min,
                         children: [
-                          Icon(Icons.chevron_right_rounded,
-                              color: Colors.white70, size: 18),
-                          Text('收起',
+                          Icon(
+                              dockLeft
+                                  ? Icons.chevron_left_rounded
+                                  : Icons.chevron_right_rounded,
+                              color: Colors.white70,
+                              size: 18),
+                          const Text('收起',
                               style: TextStyle(
                                   color: Colors.white70, fontSize: 9.5)),
                         ],
@@ -3766,6 +4888,12 @@ void showChuanyueActionSheet({
   required BuildContext context,
   required FFI ffi,
   required SessionID sessionId,
+  required String peerId,
+  required bool dockLeft,
+  required ValueChanged<bool> onDockSideChanged,
+  required double touchpadSpeed,
+  required ValueChanged<double> onTouchpadSpeedChanged,
+  required VoidCallback onOpenTextSender,
   required VoidCallback onDisconnect,
   required VoidCallback onRotateScreen,
   required VoidCallback onResetView,
@@ -3780,6 +4908,8 @@ void showChuanyueActionSheet({
   final isMuted =
       bind.sessionGetToggleOptionSync(sessionId: sessionId, arg: 'disable-audio').obs;
   final isTouchRx = ffi.ffiModel.touchMode.obs;
+  final dockLeftRx = dockLeft.obs;
+  final speedRx = touchpadSpeed.obs;
 
   showModalBottomSheet<void>(
     context: context,
@@ -3817,14 +4947,42 @@ void showChuanyueActionSheet({
         );
       }
 
+      Widget segBtn({
+        required String label,
+        required bool active,
+        required VoidCallback onTap,
+      }) {
+        return Expanded(
+          child: GestureDetector(
+            onTap: onTap,
+            child: Container(
+              alignment: Alignment.center,
+              decoration: BoxDecoration(
+                color: active ? const Color(0xFF2563EB) : Colors.transparent,
+                borderRadius: BorderRadius.circular(9),
+              ),
+              child: Text(
+                label,
+                style: TextStyle(
+                  color: active ? Colors.white : const Color(0xFFCBD5E1),
+                  fontSize: 13,
+                  fontWeight: active ? FontWeight.w600 : FontWeight.normal,
+                ),
+              ),
+            ),
+          ),
+        );
+      }
+
       Widget listTile({
         required IconData icon,
         required String title,
         required VoidCallback onTap,
+        Color iconColor = const Color(0xFFCBD5E1),
       }) {
         return ListTile(
           dense: true,
-          leading: Icon(icon, color: const Color(0xFFCBD5E1), size: 20),
+          leading: Icon(icon, color: iconColor, size: 20),
           title: Text(title,
               style: const TextStyle(color: Colors.white, fontSize: 14)),
           trailing: const Icon(Icons.chevron_right,
@@ -3853,7 +5011,7 @@ void showChuanyueActionSheet({
         top: false,
         child: Container(
           constraints: BoxConstraints(
-            maxHeight: MediaQuery.of(ctx).size.height * 0.82,
+            maxHeight: MediaQuery.of(ctx).size.height * 0.86,
           ),
           decoration: const BoxDecoration(
             color: Color(0xFF191D24),
@@ -3876,7 +5034,7 @@ void showChuanyueActionSheet({
                     ),
                   ),
                 ),
-                // Top 4-grid tiles (matching UU 远程 screenshot 3)
+                // Top 4-grid tiles (matching UU 远程)
                 Row(
                   children: [
                     topTile(
@@ -3922,15 +5080,15 @@ void showChuanyueActionSheet({
                   ],
                 ),
                 if (!ffi.ffiModel.isPeerAndroid) ...[
-                  const SizedBox(height: 16),
-                  const Text('操控模式',
+                  const SizedBox(height: 14),
+                  const Text('操控模式（按设备自动记忆）',
                       style:
-                          TextStyle(color: Color(0xFF94A3B8), fontSize: 12.5)),
-                  const SizedBox(height: 8),
+                          TextStyle(color: Color(0xFF94A3B8), fontSize: 12)),
+                  const SizedBox(height: 6),
                   Obx(() {
                     final isTouch = isTouchRx.value;
                     return Container(
-                      height: 46,
+                      height: 42,
                       padding: const EdgeInsets.all(4),
                       decoration: BoxDecoration(
                         color: const Color(0xFF2C313C),
@@ -3938,79 +5096,120 @@ void showChuanyueActionSheet({
                       ),
                       child: Row(
                         children: [
-                          Expanded(
-                            child: GestureDetector(
-                              onTap: () {
-                                if (!isTouch) {
-                                  ffi.ffiModel.toggleTouchMode();
-                                  isTouchRx.value = ffi.ffiModel.touchMode;
-                                  bind.mainSetLocalOption(
-                                      key: kOptionTouchMode, value: 'Y');
-                                }
-                              },
-                              child: Container(
-                                alignment: Alignment.center,
-                                decoration: BoxDecoration(
-                                  color: isTouch
-                                      ? const Color(0xFF2563EB)
-                                      : Colors.transparent,
-                                  borderRadius: BorderRadius.circular(9),
-                                ),
-                                child: Text(
-                                  '屏幕触控',
-                                  style: TextStyle(
-                                    color: isTouch
-                                        ? Colors.white
-                                        : const Color(0xFFCBD5E1),
-                                    fontSize: 13.5,
-                                    fontWeight: isTouch
-                                        ? FontWeight.w600
-                                        : FontWeight.normal,
-                                  ),
-                                ),
-                              ),
-                            ),
+                          segBtn(
+                            label: '屏幕触控',
+                            active: isTouch,
+                            onTap: () {
+                              if (!isTouch) {
+                                ffi.ffiModel.toggleTouchMode();
+                                isTouchRx.value = ffi.ffiModel.touchMode;
+                                bind.mainSetLocalOption(
+                                    key: kOptionTouchMode, value: 'Y');
+                                ChuanyueRemotePreferences.setTouchMode(
+                                    peerId, true);
+                              }
+                            },
                           ),
-                          Expanded(
-                            child: GestureDetector(
-                              onTap: () {
-                                if (isTouch) {
-                                  ffi.ffiModel.toggleTouchMode();
-                                  isTouchRx.value = ffi.ffiModel.touchMode;
-                                  bind.mainSetLocalOption(
-                                      key: kOptionTouchMode, value: 'N');
-                                }
-                              },
-                              child: Container(
-                                alignment: Alignment.center,
-                                decoration: BoxDecoration(
-                                  color: !isTouch
-                                      ? const Color(0xFF2563EB)
-                                      : Colors.transparent,
-                                  borderRadius: BorderRadius.circular(9),
-                                ),
-                                child: Text(
-                                  '鼠标指针',
-                                  style: TextStyle(
-                                    color: !isTouch
-                                        ? Colors.white
-                                        : const Color(0xFFCBD5E1),
-                                    fontSize: 13.5,
-                                    fontWeight: !isTouch
-                                        ? FontWeight.w600
-                                        : FontWeight.normal,
-                                  ),
-                                ),
-                              ),
-                            ),
+                          segBtn(
+                            label: '鼠标指针',
+                            active: !isTouch,
+                            onTap: () {
+                              if (isTouch) {
+                                ffi.ffiModel.toggleTouchMode();
+                                isTouchRx.value = ffi.ffiModel.touchMode;
+                                bind.mainSetLocalOption(
+                                    key: kOptionTouchMode, value: 'N');
+                                ChuanyueRemotePreferences.setTouchMode(
+                                    peerId, false);
+                              }
+                            },
+                          ),
+                        ],
+                      ),
+                    );
+                  }),
+                  const SizedBox(height: 12),
+                  const Text('横屏工具栏停靠',
+                      style:
+                          TextStyle(color: Color(0xFF94A3B8), fontSize: 12)),
+                  const SizedBox(height: 6),
+                  Obx(() {
+                    final left = dockLeftRx.value;
+                    return Container(
+                      height: 40,
+                      padding: const EdgeInsets.all(4),
+                      decoration: BoxDecoration(
+                        color: const Color(0xFF2C313C),
+                        borderRadius: BorderRadius.circular(12),
+                      ),
+                      child: Row(
+                        children: [
+                          segBtn(
+                            label: '停靠右侧',
+                            active: !left,
+                            onTap: () {
+                              dockLeftRx.value = false;
+                              onDockSideChanged(false);
+                            },
+                          ),
+                          segBtn(
+                            label: '停靠左侧（左手）',
+                            active: left,
+                            onTap: () {
+                              dockLeftRx.value = true;
+                              onDockSideChanged(true);
+                            },
+                          ),
+                        ],
+                      ),
+                    );
+                  }),
+                  const SizedBox(height: 12),
+                  const Text('触控板灵敏度',
+                      style:
+                          TextStyle(color: Color(0xFF94A3B8), fontSize: 12)),
+                  const SizedBox(height: 6),
+                  Obx(() {
+                    final sp = speedRx.value;
+                    return Container(
+                      height: 40,
+                      padding: const EdgeInsets.all(4),
+                      decoration: BoxDecoration(
+                        color: const Color(0xFF2C313C),
+                        borderRadius: BorderRadius.circular(12),
+                      ),
+                      child: Row(
+                        children: [
+                          segBtn(
+                            label: '精细 0.8x',
+                            active: sp <= 0.9,
+                            onTap: () {
+                              speedRx.value = 0.8;
+                              onTouchpadSpeedChanged(0.8);
+                            },
+                          ),
+                          segBtn(
+                            label: '标准 1.2x',
+                            active: sp > 0.9 && sp < 1.6,
+                            onTap: () {
+                              speedRx.value = 1.2;
+                              onTouchpadSpeedChanged(1.2);
+                            },
+                          ),
+                          segBtn(
+                            label: '快速 1.8x',
+                            active: sp >= 1.6,
+                            onTap: () {
+                              speedRx.value = 1.8;
+                              onTouchpadSpeedChanged(1.8);
+                            },
                           ),
                         ],
                       ),
                     );
                   }),
                 ],
-                const SizedBox(height: 16),
-                // Grouped cards (matching UU 远程 screenshot 4)
+                const SizedBox(height: 14),
                 Container(
                   decoration: BoxDecoration(
                     color: const Color(0xFF252A34),
@@ -4018,6 +5217,13 @@ void showChuanyueActionSheet({
                   ),
                   child: Column(
                     children: [
+                      listTile(
+                        icon: Icons.auto_awesome_rounded,
+                        iconColor: const Color(0xFF60A5FA),
+                        title: '快捷指令 / 语音发送',
+                        onTap: onOpenTextSender,
+                      ),
+                      const Divider(height: 1, color: Color(0xFF333946)),
                       listTile(
                         icon: Icons.tv_rounded,
                         title: '显示与画质设置',
@@ -4047,9 +5253,10 @@ void showChuanyueActionSheet({
                   spacing: 8,
                   runSpacing: 6,
                   children: [
+                    quickKey('Esc', () => onInputKey('VK_ESCAPE')),
                     quickKey('Ctrl+Alt+Del',
                         () => bind.sessionCtrlAltDel(sessionId: sessionId)),
-                    quickKey('复制 Ctrl+C',
+                    quickKey('复制/中断 Ctrl+C',
                         () => onSendCombo('VK_C', ctrl: true)),
                     quickKey('粘贴 Ctrl+V',
                         () => onSendCombo('VK_V', ctrl: true)),
@@ -4082,7 +5289,7 @@ void showChuanyueActionSheet({
     # 6) 手机远控页接入：全屏 Stack + resizeToAvoidBottomInset:false + PopScope 返回确认 + 紧凑键盘条
     edit("flutter/lib/mobile/pages/remote_page.dart", [
         ("import '../widgets/custom_scale_widget.dart';",
-         "import '../widgets/custom_scale_widget.dart';\nimport '../widgets/chuanyue_mobile_remote_ui.dart';"),
+         "import '../widgets/custom_scale_widget.dart';\nimport '../widgets/chuanyue_mobile_remote_ui.dart';\nimport '../widgets/chuanyue_remote_preferences.dart';\nimport '../widgets/chuanyue_text_sender.dart';\nimport '../widgets/chuanyue_touchpad.dart';"),
         ("SystemChrome.setEnabledSystemUIMode(SystemUiMode.manual, overlays: []);",
          "SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);"),
         ("""      _timer = Timer(kMobileDelaySoftKeyboardFocus, () {
@@ -4105,7 +5312,7 @@ void showChuanyueActionSheet({
                             child:
                                 OrientationBuilder(builder: (ctx, orientation) {"""),
         ("  bool _showGestureHelp = false;",
-         "  bool _showGestureHelp = false;\n  bool _cyRightRailExpanded = true;\n  bool _cyRetryingDirect = false;\n  bool? _cyForceLandscape;"),
+         "  bool _showGestureHelp = false;\n  bool _cyRightRailExpanded = true;\n  bool _cyRailDockLeft = false;\n  bool _cyTouchpadVisible = true;\n  double _cyTouchpadSpeed = 1.2;\n  bool _cyPrefsLoaded = false;\n  bool _cyRetryingDirect = false;\n  bool? _cyForceLandscape;"),
         ("""  void onSoftKeyboardChanged(bool visible) {
     if (!visible) {""",
          """  void onSoftKeyboardChanged(bool visible) {
@@ -4230,6 +5437,26 @@ void showChuanyueActionSheet({
                                   children: [
                                     Positioned.fill(child: canvasChild),
                                     if (showControls &&
+                                        orientation == Orientation.portrait &&
+                                        _cyTouchpadVisible &&
+                                        !gFFI.ffiModel.isPeerAndroid)
+                                      Positioned(
+                                        left: 0,
+                                        right: 0,
+                                        bottom: 58 +
+                                            MediaQuery.of(context)
+                                                .padding
+                                                .bottom,
+                                        child: ChuanyueVirtualTouchpad(
+                                          ffi: gFFI,
+                                          speed: _cyTouchpadSpeed,
+                                          onSpeedChanged:
+                                              _cySetTouchpadSpeed,
+                                          onCollapse: () =>
+                                              _cySetTouchpadVisible(false),
+                                        ),
+                                      ),
+                                    if (showControls &&
                                         orientation == Orientation.portrait)
                                       Positioned(
                                         left: 0,
@@ -4237,9 +5464,12 @@ void showChuanyueActionSheet({
                                         bottom: 0,
                                         child: ChuanyuePortraitBottomBar(
                                           ffi: gFFI,
-                                          onShowAllWindows: () => _cySendCombo(
-                                              'VK_TAB',
-                                              command: true),
+                                          touchpadVisible: _cyTouchpadVisible,
+                                          onOpenTextSender:
+                                              _openChuanyueTextSender,
+                                          onToggleTouchpad: () =>
+                                              _cySetTouchpadVisible(
+                                                  !_cyTouchpadVisible),
                                           onShowDesktop: () => _cySendCombo(
                                               'VK_D',
                                               command: true),
@@ -4253,10 +5483,13 @@ void showChuanyueActionSheet({
                                         child: ChuanyueLandscapeRightRail(
                                           ffi: gFFI,
                                           expanded: _cyRightRailExpanded,
+                                          dockLeft: _cyRailDockLeft,
                                           onToggleExpand: _cyToggleRightRail,
                                           onRotateScreen: () =>
                                               _cyToggleOrientation(orientation),
                                           onOpenDrawer: _openChuanyueSheet,
+                                          onOpenTextSender:
+                                              _openChuanyueTextSender,
                                           onOpenKeyboard: openKeyboard,
                                           onShowDesktop: () => _cySendCombo(
                                               'VK_D',
@@ -4466,8 +5699,60 @@ void showChuanyueActionSheet({
                               );
                             }),"""),
         ("""  // * Currently mobile does not enable map mode""",
-         """  Future<void> _cyApplyAdaptiveFit() async {
+         """  void _cyLoadPeerPreferences() {
+    if (_cyPrefsLoaded || !mounted) return;
+    _cyPrefsLoaded = true;
+    final dockLeft = ChuanyueRemotePreferences.getRailDockLeft(widget.id);
+    final padOpen = ChuanyueRemotePreferences.getTouchpadOpen(widget.id);
+    final padSpeed = ChuanyueRemotePreferences.getTouchpadSpeed(widget.id);
+    final savedTouch = ChuanyueRemotePreferences.getTouchMode(widget.id);
+    if (savedTouch != null && !gFFI.ffiModel.isPeerAndroid) {
+      if (gFFI.ffiModel.touchMode != savedTouch) {
+        gFFI.ffiModel.toggleTouchMode();
+      }
+    }
+    setState(() {
+      _cyRailDockLeft = dockLeft;
+      _cyTouchpadVisible = padOpen;
+      _cyTouchpadSpeed = padSpeed;
+    });
+  }
+
+  void _cySetRailDockLeft(bool dockLeft) {
+    ChuanyueRemotePreferences.setRailDockLeft(widget.id, dockLeft);
+    if (mounted) {
+      setState(() => _cyRailDockLeft = dockLeft);
+    }
+  }
+
+  void _cySetTouchpadVisible(bool visible) {
+    ChuanyueRemotePreferences.setTouchpadOpen(widget.id, visible);
+    if (mounted) {
+      setState(() => _cyTouchpadVisible = visible);
+    }
+  }
+
+  void _cySetTouchpadSpeed(double speed) {
+    ChuanyueRemotePreferences.setTouchpadSpeed(widget.id, speed);
+    if (mounted) {
+      setState(() => _cyTouchpadSpeed = speed);
+    }
+  }
+
+  void _openChuanyueTextSender() {
+    _cyCloseKeyboard();
+    showChuanyueTextSenderSheet(
+      context: context,
+      ffi: gFFI,
+      sessionId: sessionId,
+      onInputKey: (k) => inputModel.inputKey(k),
+      onSendCombo: _cySendCombo,
+    );
+  }
+
+  Future<void> _cyApplyAdaptiveFit() async {
     if (!mounted) return;
+    _cyLoadPeerPreferences();
     await bind.sessionSetViewStyle(
         sessionId: sessionId, value: kRemoteViewStyleAdaptive);
     await gFFI.canvasModel.updateViewStyle();
@@ -4571,6 +5856,12 @@ void showChuanyueActionSheet({
       context: context,
       ffi: gFFI,
       sessionId: sessionId,
+      peerId: widget.id,
+      dockLeft: _cyRailDockLeft,
+      onDockSideChanged: _cySetRailDockLeft,
+      touchpadSpeed: _cyTouchpadSpeed,
+      onTouchpadSpeedChanged: _cySetTouchpadSpeed,
+      onOpenTextSender: _openChuanyueTextSender,
       onDisconnect: () => _cyDisconnectAndExit(),
       onRotateScreen: () =>
           _cyToggleOrientation(_currentOrientation ?? Orientation.portrait),
