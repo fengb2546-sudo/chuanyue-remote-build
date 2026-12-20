@@ -55,7 +55,7 @@ ANDROID_APP_ID = "com.chuanyue.remote"
 
 # 版本号自增基线：保留 Cargo.toml=1.5.3（维持协议与 MSI WiX 数字版本兼容），
 # 对 flutter/pubspec.yaml 注入 1.5.3-v<build_num>+<71+build_num>，同步到内置更新器
-CHUANYUE_BUILD = 19
+CHUANYUE_BUILD = 20
 UPSTREAM_BASE_VERSION = "1.5.3"
 UPSTREAM_PUBSPEC_BUILD = 71
 
@@ -3461,6 +3461,8 @@ class ChuanyueRemotePreferences {
   static const String keyRailSide = 'cy_rail_side';
   static const String keyTouchpadOpen = 'cy_touchpad_open';
   static const String keyTouchpadSpeed = 'cy_touchpad_speed';
+  static const String keyLandMouseOpen = 'cy_land_mouse_open';
+  static const String keyLandTouchpadOpen = 'cy_land_touchpad_open';
   static const String keyQuickCommands = 'cy_quick_commands_v1';
 
   static const List<String> defaultQuickCommands = [
@@ -3534,6 +3536,26 @@ class ChuanyueRemotePreferences {
     _setPeer(peerId, keyTouchpadSpeed, speed.toStringAsFixed(1));
   }
 
+  /// 横屏悬浮滚轮 + 鼠键胶囊开关：未设置时默认 true（一横屏即可直接滚屏/点左右键）
+  static bool getLandMouseOpen(String peerId) {
+    final v = _getPeer(peerId, keyLandMouseOpen);
+    if (v == 'N') return false;
+    return true;
+  }
+
+  static void setLandMouseOpen(String peerId, bool open) {
+    _setPeer(peerId, keyLandMouseOpen, open ? 'Y' : 'N');
+  }
+
+  /// 横屏悬浮半透明触控板开关：未设置时默认 false（避免遮挡横屏画面，点侧栏一键呼出）
+  static bool getLandTouchpadOpen(String peerId) {
+    return _getPeer(peerId, keyLandTouchpadOpen) == 'Y';
+  }
+
+  static void setLandTouchpadOpen(String peerId, bool open) {
+    _setPeer(peerId, keyLandTouchpadOpen, open ? 'Y' : 'N');
+  }
+
   static List<String> getQuickCommands() {
     try {
       final raw = bind.mainGetLocalOption(key: keyQuickCommands);
@@ -3587,6 +3609,7 @@ class ChuanyueVirtualTouchpad extends StatefulWidget {
   final double speed;
   final ValueChanged<double> onSpeedChanged;
   final VoidCallback onCollapse;
+  final bool floating;
 
   const ChuanyueVirtualTouchpad({
     Key? key,
@@ -3594,6 +3617,7 @@ class ChuanyueVirtualTouchpad extends StatefulWidget {
     required this.speed,
     required this.onSpeedChanged,
     required this.onCollapse,
+    this.floating = false,
   }) : super(key: key);
 
   @override
@@ -3740,17 +3764,36 @@ class _ChuanyueVirtualTouchpadState extends State<ChuanyueVirtualTouchpad> {
 
   @override
   Widget build(BuildContext context) {
-    final screenH = MediaQuery.of(context).size.height;
-    final padHeight = math.min(228.0, math.max(168.0, screenH * 0.27));
+    final sz = MediaQuery.of(context).size;
+    final padWidth = widget.floating
+        ? math.min(316.0, math.max(240.0, sz.width * 0.42))
+        : null;
+    final padHeight = widget.floating
+        ? math.min(184.0, math.max(146.0, sz.height * 0.46))
+        : math.min(228.0, math.max(168.0, sz.height * 0.27));
 
     return Container(
+      width: padWidth,
       height: padHeight,
-      decoration: const BoxDecoration(
-        color: Color(0xF00E121B),
-        border: Border(
-          top: BorderSide(color: Color(0x2BFFFFFF), width: 0.8),
-        ),
-      ),
+      decoration: widget.floating
+          ? BoxDecoration(
+              color: const Color(0xC80E121B),
+              borderRadius: BorderRadius.circular(14),
+              border: Border.all(color: const Color(0x38FFFFFF), width: 0.9),
+              boxShadow: const [
+                BoxShadow(
+                  color: Color(0x55000000),
+                  blurRadius: 14,
+                  offset: Offset(0, 4),
+                ),
+              ],
+            )
+          : const BoxDecoration(
+              color: Color(0xF00E121B),
+              border: Border(
+                top: BorderSide(color: Color(0x2BFFFFFF), width: 0.8),
+              ),
+            ),
       child: Column(
         children: [
           // 顶部控制条（32px）
@@ -4055,6 +4098,303 @@ class _ChuanyueVirtualTouchpadState extends State<ChuanyueVirtualTouchpad> {
             ),
           ),
         ],
+      ),
+    );
+  }
+}
+
+/// 横屏轻量悬浮竖向滚轮滑条（半透明、停靠在侧栏对侧边缘，绝不挡住桌面中心）
+class ChuanyueLandscapeScrollStrip extends StatefulWidget {
+  final FFI ffi;
+
+  const ChuanyueLandscapeScrollStrip({
+    Key? key,
+    required this.ffi,
+  }) : super(key: key);
+
+  @override
+  State<ChuanyueLandscapeScrollStrip> createState() =>
+      _ChuanyueLandscapeScrollStripState();
+}
+
+class _ChuanyueLandscapeScrollStripState
+    extends State<ChuanyueLandscapeScrollStrip> {
+  double _accum = 0;
+
+  bool get _canInput =>
+      !widget.ffi.ffiModel.viewOnly && widget.ffi.ffiModel.keyboard;
+
+  void _onMove(PointerMoveEvent e) {
+    if (!_canInput) return;
+    _accum += e.delta.dy;
+    const threshold = 12.0;
+    while (_accum.abs() >= threshold) {
+      final step = _accum > 0 ? 1 : -1;
+      _accum -= step * threshold;
+      widget.ffi.inputModel.scroll(step);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      width: 42,
+      height: 156,
+      decoration: BoxDecoration(
+        color: const Color(0xA6101520),
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: Colors.white24, width: 0.9),
+        boxShadow: const [
+          BoxShadow(
+            color: Color(0x44000000),
+            blurRadius: 10,
+            offset: Offset(0, 3),
+          ),
+        ],
+      ),
+      child: Column(
+        children: [
+          InkWell(
+            onTap: () {
+              if (_canInput) widget.ffi.inputModel.scroll(-2);
+            },
+            borderRadius: const BorderRadius.vertical(top: Radius.circular(14)),
+            child: const SizedBox(
+              width: 42,
+              height: 32,
+              child: Icon(Icons.keyboard_arrow_up_rounded,
+                  color: Colors.white70, size: 22),
+            ),
+          ),
+          Expanded(
+            child: Listener(
+              behavior: HitTestBehavior.opaque,
+              onPointerDown: (_) => _accum = 0,
+              onPointerMove: _onMove,
+              child: const Center(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(Icons.unfold_more_rounded,
+                        color: Color(0xFF93C5FD), size: 18),
+                    SizedBox(height: 2),
+                    Text(
+                      '滚\n轮',
+                      textAlign: TextAlign.center,
+                      style: TextStyle(
+                        color: Color(0xFFE2E8F0),
+                        fontSize: 10.5,
+                        height: 1.2,
+                        fontWeight: FontWeight.w500,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+          InkWell(
+            onTap: () {
+              if (_canInput) widget.ffi.inputModel.scroll(2);
+            },
+            borderRadius:
+                const BorderRadius.vertical(bottom: Radius.circular(14)),
+            child: const SizedBox(
+              width: 42,
+              height: 32,
+              child: Icon(Icons.keyboard_arrow_down_rounded,
+                  color: Colors.white70, size: 22),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+/// 横屏轻量悬浮鼠键胶囊（左键 / 拖动锁 / 右键，半透明停靠在侧栏对侧底部）
+class ChuanyueLandscapeMouseCapsule extends StatefulWidget {
+  final FFI ffi;
+
+  const ChuanyueLandscapeMouseCapsule({
+    Key? key,
+    required this.ffi,
+  }) : super(key: key);
+
+  @override
+  State<ChuanyueLandscapeMouseCapsule> createState() =>
+      _ChuanyueLandscapeMouseCapsuleState();
+}
+
+class _ChuanyueLandscapeMouseCapsuleState
+    extends State<ChuanyueLandscapeMouseCapsule> {
+  bool _dragLocked = false;
+  bool _leftPressed = false;
+  bool _rightPressed = false;
+
+  bool get _canInput =>
+      !widget.ffi.ffiModel.viewOnly && widget.ffi.ffiModel.keyboard;
+
+  @override
+  void dispose() {
+    if (_dragLocked || _leftPressed) {
+      try {
+        widget.ffi.inputModel.tapUp(MouseButtons.left);
+      } catch (_) {}
+      _dragLocked = false;
+      _leftPressed = false;
+    }
+    super.dispose();
+  }
+
+  void _toggleDragLock() {
+    if (!_canInput) return;
+    setState(() => _dragLocked = !_dragLocked);
+    if (_dragLocked) {
+      widget.ffi.inputModel.tapDown(MouseButtons.left);
+    } else {
+      widget.ffi.inputModel.tapUp(MouseButtons.left);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Material(
+      color: Colors.transparent,
+      child: Container(
+        height: 40,
+        padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 4),
+        decoration: BoxDecoration(
+          color: const Color(0xB8101520),
+          borderRadius: BorderRadius.circular(12),
+          border: Border.all(color: Colors.white24, width: 0.9),
+          boxShadow: const [
+            BoxShadow(
+              color: Color(0x44000000),
+              blurRadius: 10,
+              offset: Offset(0, 3),
+            ),
+          ],
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            GestureDetector(
+              onTapDown: (_) {
+                if (!_canInput) return;
+                setState(() => _leftPressed = true);
+                widget.ffi.inputModel.tapDown(MouseButtons.left);
+              },
+              onTapUp: (_) {
+                if (!_canInput) return;
+                setState(() => _leftPressed = false);
+                widget.ffi.inputModel.tapUp(MouseButtons.left);
+              },
+              onTapCancel: () {
+                if (!_leftPressed) return;
+                setState(() => _leftPressed = false);
+                widget.ffi.inputModel.tapUp(MouseButtons.left);
+              },
+              child: Container(
+                width: 58,
+                alignment: Alignment.center,
+                decoration: BoxDecoration(
+                  color: _leftPressed
+                      ? const Color(0xFF2563EB)
+                      : const Color(0xFF232C3F),
+                  borderRadius: BorderRadius.circular(8),
+                  border: Border.all(color: const Color(0xFF334155), width: 0.7),
+                ),
+                child: const Text(
+                  '左键',
+                  style: TextStyle(
+                    color: Colors.white,
+                    fontSize: 12,
+                    fontWeight: FontWeight.w500,
+                  ),
+                ),
+              ),
+            ),
+            const SizedBox(width: 5),
+            InkWell(
+              onTap: _toggleDragLock,
+              borderRadius: BorderRadius.circular(8),
+              child: Container(
+                padding: const EdgeInsets.symmetric(horizontal: 10),
+                alignment: Alignment.center,
+                decoration: BoxDecoration(
+                  color: _dragLocked
+                      ? const Color(0xFF2563EB)
+                      : const Color(0xFF232C3F),
+                  borderRadius: BorderRadius.circular(8),
+                  border: Border.all(
+                    color: _dragLocked
+                        ? const Color(0xFF60A5FA)
+                        : const Color(0xFF334155),
+                    width: _dragLocked ? 1.0 : 0.7,
+                  ),
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(
+                      _dragLocked
+                          ? Icons.lock_rounded
+                          : Icons.lock_open_rounded,
+                      size: 13,
+                      color: Colors.white,
+                    ),
+                    const SizedBox(width: 3),
+                    Text(
+                      _dragLocked ? '已锁' : '拖动',
+                      style: const TextStyle(
+                        color: Colors.white,
+                        fontSize: 12,
+                        fontWeight: FontWeight.w500,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+            const SizedBox(width: 5),
+            GestureDetector(
+              onTapDown: (_) {
+                if (!_canInput) return;
+                setState(() => _rightPressed = true);
+              },
+              onTapUp: (_) {
+                if (!_canInput) return;
+                setState(() => _rightPressed = false);
+                widget.ffi.inputModel.tap(MouseButtons.right);
+              },
+              onTapCancel: () {
+                if (_rightPressed) {
+                  setState(() => _rightPressed = false);
+                }
+              },
+              child: Container(
+                width: 58,
+                alignment: Alignment.center,
+                decoration: BoxDecoration(
+                  color: _rightPressed
+                      ? const Color(0xFF2563EB)
+                      : const Color(0xFF232C3F),
+                  borderRadius: BorderRadius.circular(8),
+                  border: Border.all(color: const Color(0xFF334155), width: 0.7),
+                ),
+                child: const Text(
+                  '右键',
+                  style: TextStyle(
+                    color: Colors.white,
+                    fontSize: 12,
+                    fontWeight: FontWeight.w500,
+                  ),
+                ),
+              ),
+            ),
+          ],
+        ),
       ),
     );
   }
@@ -4659,10 +4999,14 @@ class ChuanyueLandscapeRightRail extends StatelessWidget {
   final FFI ffi;
   final bool expanded;
   final bool dockLeft;
+  final bool landMouseVisible;
+  final bool landTouchpadVisible;
   final VoidCallback onToggleExpand;
   final VoidCallback onRotateScreen;
   final VoidCallback onOpenDrawer;
   final VoidCallback onOpenTextSender;
+  final VoidCallback onToggleLandMouse;
+  final VoidCallback onToggleLandTouchpad;
   final VoidCallback onOpenKeyboard;
   final VoidCallback onShowDesktop;
   final VoidCallback onShowAllWindows;
@@ -4672,10 +5016,14 @@ class ChuanyueLandscapeRightRail extends StatelessWidget {
     required this.ffi,
     required this.expanded,
     required this.dockLeft,
+    required this.landMouseVisible,
+    required this.landTouchpadVisible,
     required this.onToggleExpand,
     required this.onRotateScreen,
     required this.onOpenDrawer,
     required this.onOpenTextSender,
+    required this.onToggleLandMouse,
+    required this.onToggleLandTouchpad,
     required this.onOpenKeyboard,
     required this.onShowDesktop,
     required this.onShowAllWindows,
@@ -4756,6 +5104,24 @@ class ChuanyueLandscapeRightRail extends StatelessWidget {
                   if (canInput)
                     _railBtn(Icons.auto_awesome_rounded, '指令', onOpenTextSender,
                         color: const Color(0xFF93C5FD)),
+                  if (!ffi.ffiModel.isPeerAndroid && canInput) ...[
+                    _railBtn(
+                      Icons.swap_vert_circle_outlined,
+                      '鼠键',
+                      onToggleLandMouse,
+                      color: landMouseVisible
+                          ? const Color(0xFF60A5FA)
+                          : Colors.white70,
+                    ),
+                    _railBtn(
+                      Icons.mouse_outlined,
+                      '触控板',
+                      onToggleLandTouchpad,
+                      color: landTouchpadVisible
+                          ? const Color(0xFF60A5FA)
+                          : Colors.white70,
+                    ),
+                  ],
                   _railBtn(Icons.screen_rotation_rounded, '旋转', onRotateScreen,
                       color: Colors.lightBlueAccent),
                   if (canInput)
@@ -5289,7 +5655,7 @@ void showChuanyueActionSheet({
     # 6) 手机远控页接入：全屏 Stack + resizeToAvoidBottomInset:false + PopScope 返回确认 + 紧凑键盘条
     edit("flutter/lib/mobile/pages/remote_page.dart", [
         ("import '../widgets/custom_scale_widget.dart';",
-         "import '../widgets/custom_scale_widget.dart';\nimport '../widgets/chuanyue_mobile_remote_ui.dart';\nimport '../widgets/chuanyue_remote_preferences.dart';\nimport '../widgets/chuanyue_text_sender.dart';\nimport '../widgets/chuanyue_touchpad.dart';"),
+         "import 'dart:math' as math;\nimport '../widgets/custom_scale_widget.dart';\nimport '../widgets/chuanyue_mobile_remote_ui.dart';\nimport '../widgets/chuanyue_remote_preferences.dart';\nimport '../widgets/chuanyue_text_sender.dart';\nimport '../widgets/chuanyue_touchpad.dart';"),
         ("SystemChrome.setEnabledSystemUIMode(SystemUiMode.manual, overlays: []);",
          "SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);"),
         ("""      _timer = Timer(kMobileDelaySoftKeyboardFocus, () {
@@ -5312,7 +5678,7 @@ void showChuanyueActionSheet({
                             child:
                                 OrientationBuilder(builder: (ctx, orientation) {"""),
         ("  bool _showGestureHelp = false;",
-         "  bool _showGestureHelp = false;\n  bool _cyRightRailExpanded = true;\n  bool _cyRailDockLeft = false;\n  bool _cyTouchpadVisible = true;\n  double _cyTouchpadSpeed = 1.2;\n  bool _cyPrefsLoaded = false;\n  bool _cyRetryingDirect = false;\n  bool? _cyForceLandscape;"),
+         "  bool _showGestureHelp = false;\n  bool _cyRightRailExpanded = true;\n  bool _cyRailDockLeft = false;\n  bool _cyTouchpadVisible = true;\n  bool _cyLandMouseVisible = true;\n  bool _cyLandTouchpadVisible = false;\n  double _cyTouchpadSpeed = 1.2;\n  bool _cyPrefsLoaded = false;\n  bool _cyRetryingDirect = false;\n  bool? _cyForceLandscape;"),
         ("""  void onSoftKeyboardChanged(bool visible) {
     if (!visible) {""",
          """  void onSoftKeyboardChanged(bool visible) {
@@ -5478,18 +5844,126 @@ void showChuanyueActionSheet({
                                         ),
                                       ),
                                     if (showControls &&
+                                        orientation == Orientation.landscape &&
+                                        !gFFI.ffiModel.isPeerAndroid &&
+                                        _cyLandTouchpadVisible)
+                                      Positioned(
+                                        left: _cyRailDockLeft
+                                            ? null
+                                            : math.max(
+                                                    MediaQuery.of(context)
+                                                        .viewPadding
+                                                        .left,
+                                                    12.0) +
+                                                8.0,
+                                        right: _cyRailDockLeft
+                                            ? math.max(
+                                                    MediaQuery.of(context)
+                                                        .viewPadding
+                                                        .right,
+                                                    12.0) +
+                                                8.0
+                                            : null,
+                                        bottom: math.max(
+                                                MediaQuery.of(context)
+                                                    .padding
+                                                    .bottom,
+                                                8.0) +
+                                            6.0,
+                                        child: ChuanyueVirtualTouchpad(
+                                          ffi: gFFI,
+                                          speed: _cyTouchpadSpeed,
+                                          floating: true,
+                                          onSpeedChanged: _cySetTouchpadSpeed,
+                                          onCollapse: () =>
+                                              _cySetLandTouchpadVisible(false),
+                                        ),
+                                      ),
+                                    if (showControls &&
+                                        orientation == Orientation.landscape &&
+                                        !gFFI.ffiModel.isPeerAndroid &&
+                                        !_cyLandTouchpadVisible &&
+                                        _cyLandMouseVisible)
+                                      Positioned(
+                                        left: _cyRailDockLeft
+                                            ? null
+                                            : math.max(
+                                                    MediaQuery.of(context)
+                                                        .viewPadding
+                                                        .left,
+                                                    14.0) +
+                                                8.0,
+                                        right: _cyRailDockLeft
+                                            ? math.max(
+                                                    MediaQuery.of(context)
+                                                        .viewPadding
+                                                        .right,
+                                                    14.0) +
+                                                8.0
+                                            : null,
+                                        top: (MediaQuery.of(context)
+                                                    .size
+                                                    .height -
+                                                156.0) /
+                                            2.0,
+                                        child: ChuanyueLandscapeScrollStrip(
+                                          ffi: gFFI,
+                                        ),
+                                      ),
+                                    if (showControls &&
+                                        orientation == Orientation.landscape &&
+                                        !gFFI.ffiModel.isPeerAndroid &&
+                                        !_cyLandTouchpadVisible &&
+                                        _cyLandMouseVisible)
+                                      Positioned(
+                                        left: _cyRailDockLeft
+                                            ? null
+                                            : math.max(
+                                                    MediaQuery.of(context)
+                                                        .viewPadding
+                                                        .left,
+                                                    14.0) +
+                                                8.0,
+                                        right: _cyRailDockLeft
+                                            ? math.max(
+                                                    MediaQuery.of(context)
+                                                        .viewPadding
+                                                        .right,
+                                                    14.0) +
+                                                8.0
+                                            : null,
+                                        bottom: math.max(
+                                                MediaQuery.of(context)
+                                                    .padding
+                                                    .bottom,
+                                                10.0) +
+                                            4.0,
+                                        child: ChuanyueLandscapeMouseCapsule(
+                                          ffi: gFFI,
+                                        ),
+                                      ),
+                                    if (showControls &&
                                         orientation == Orientation.landscape)
                                       Positioned.fill(
                                         child: ChuanyueLandscapeRightRail(
                                           ffi: gFFI,
                                           expanded: _cyRightRailExpanded,
                                           dockLeft: _cyRailDockLeft,
+                                          landMouseVisible: _cyLandMouseVisible,
+                                          landTouchpadVisible:
+                                              _cyLandTouchpadVisible,
                                           onToggleExpand: _cyToggleRightRail,
                                           onRotateScreen: () =>
                                               _cyToggleOrientation(orientation),
                                           onOpenDrawer: _openChuanyueSheet,
                                           onOpenTextSender:
                                               _openChuanyueTextSender,
+                                          onToggleLandMouse: () =>
+                                              _cySetLandMouseVisible(
+                                                  !_cyLandMouseVisible),
+                                          onToggleLandTouchpad: () =>
+                                              _cySetLandTouchpadVisible(
+                                                  !_cyLandTouchpadVisible),
                                           onOpenKeyboard: openKeyboard,
                                           onShowDesktop: () => _cySendCombo(
                                               'VK_D',
@@ -5704,6 +6178,9 @@ void showChuanyueActionSheet({
     _cyPrefsLoaded = true;
     final dockLeft = ChuanyueRemotePreferences.getRailDockLeft(widget.id);
     final padOpen = ChuanyueRemotePreferences.getTouchpadOpen(widget.id);
+    final landMouseOpen = ChuanyueRemotePreferences.getLandMouseOpen(widget.id);
+    final landPadOpen =
+        ChuanyueRemotePreferences.getLandTouchpadOpen(widget.id);
     final padSpeed = ChuanyueRemotePreferences.getTouchpadSpeed(widget.id);
     final savedTouch = ChuanyueRemotePreferences.getTouchMode(widget.id);
     if (savedTouch != null && !gFFI.ffiModel.isPeerAndroid) {
@@ -5714,8 +6191,30 @@ void showChuanyueActionSheet({
     setState(() {
       _cyRailDockLeft = dockLeft;
       _cyTouchpadVisible = padOpen;
+      _cyLandMouseVisible = landMouseOpen;
+      _cyLandTouchpadVisible = landPadOpen;
       _cyTouchpadSpeed = padSpeed;
     });
+  }
+
+  void _cySetLandMouseVisible(bool visible) {
+    ChuanyueRemotePreferences.setLandMouseOpen(widget.id, visible);
+    if (mounted) {
+      setState(() {
+        _cyLandMouseVisible = visible;
+        if (visible) {
+          _cyLandTouchpadVisible = false;
+          ChuanyueRemotePreferences.setLandTouchpadOpen(widget.id, false);
+        }
+      });
+    }
+  }
+
+  void _cySetLandTouchpadVisible(bool visible) {
+    ChuanyueRemotePreferences.setLandTouchpadOpen(widget.id, visible);
+    if (mounted) {
+      setState(() => _cyLandTouchpadVisible = visible);
+    }
   }
 
   void _cySetRailDockLeft(bool dockLeft) {
