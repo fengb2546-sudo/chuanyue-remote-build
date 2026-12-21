@@ -55,7 +55,7 @@ ANDROID_APP_ID = "com.chuanyue.remote"
 
 # 版本号自增基线：保留 Cargo.toml=1.5.3（维持协议与 MSI WiX 数字版本兼容），
 # 对 flutter/pubspec.yaml 注入 1.5.3-v<build_num>+<71+build_num>，同步到内置更新器
-CHUANYUE_BUILD = 20
+CHUANYUE_BUILD = 21
 UPSTREAM_BASE_VERSION = "1.5.3"
 UPSTREAM_PUBSPEC_BUILD = 71
 
@@ -100,7 +100,7 @@ def build_default_settings_block(host: str, relay: str, api_server: str, pub_key
     entries = [
         ("custom-rendezvous-server", host),
         ("key", pub_key),
-        ("direct-server", "Y"),
+        ("direct-server", "N"),
         ("ice-servers", f"stun:{host}:3478,stun:stun.hitv.com:3478,stun:stun.chat.bilibili.com:3478,stun:stun.cloudflare.com:3478"),
     ]
     if relay:
@@ -6456,17 +6456,7 @@ def apply_v10_performance_clean(src: Path):
     }"""),
     ], src)
 
-    # 2) direct_server 默认启用 21118 同局域网直连监听（仅显式设 direct-server=N 时关闭）
-    edit("src/rendezvous_mediator.rs", [
-        ("""        let disabled = !option2bool(
-            OPTION_DIRECT_SERVER,
-            &Config::get_option(OPTION_DIRECT_SERVER),
-        ) || option2bool("stop-service", &Config::get_option("stop-service"));""",
-         """        let direct_opt = Config::get_option(OPTION_DIRECT_SERVER);
-        let disabled = (!direct_opt.is_empty()
-            && !option2bool(OPTION_DIRECT_SERVER, &direct_opt))
-            || option2bool("stop-service", &Config::get_option("stop-service"));"""),
-    ], src)
+    # 2) v21: 保持上游默认仅在显式 direct-server=Y 时监听 21118（杜绝非安全连接红盾弹窗）
 
     # 3) VP8 软编在 Windows 上启用多线程并适度下调主动丢帧阈值（libs/scrap/src/common/vpxcodec.rs）
     edit("libs/scrap/src/common/vpxcodec.rs", [
@@ -6806,127 +6796,7 @@ def apply_v13_direct_and_encoder(src: Path, host: str):
             }"""),
     ], src)
 
-    # 4) src/client.rs：Windows 一体化内置 EasyTier 真 P2P 竞速候选（仅验证 easytier-cli peer == p2p 时启用，绝不把 relay 伪装成直连）
-    edit("src/client.rs", [
-        ("""impl Client {""",
-         """#[cfg(windows)]
-fn chuanyue_verified_easytier_p2p_map() -> HashMap<String, String> {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    static CACHE: std::sync::OnceLock<
-        Mutex<Option<(std::time::Instant, HashMap<String, String>)>>,
-    > = std::sync::OnceLock::new();
-    let cache = CACHE.get_or_init(|| Mutex::new(None));
-    if let Ok(guard) = cache.lock() {
-        if let Some((ts, ref cached)) = *guard {
-            if ts.elapsed().as_secs() < 5 {
-                return cached.clone();
-            }
-        }
-    }
-
-    let base = std::path::Path::new("C:/Program Files/ChuanyueEasyTier");
-    let peers_path = base.join("easytier_peers.json");
-    let cli_path = base.join("easytier-cli.exe");
-    let mut verified: HashMap<String, String> = HashMap::new();
-    if peers_path.exists() && cli_path.exists() {
-        if let Ok(raw) = std::fs::read_to_string(&peers_path) {
-            if let Ok(peer_map) = serde_json::from_str::<HashMap<String, String>>(&raw) {
-                if !peer_map.is_empty() {
-                    if let Ok(out) = std::process::Command::new(&cli_path)
-                        .arg("peer")
-                        .creation_flags(CREATE_NO_WINDOW)
-                        .output()
-                    {
-                        if out.status.success() {
-                            let stdout = String::from_utf8_lossy(&out.stdout);
-                            let mut p2p_ips: std::collections::HashSet<String> =
-                                std::collections::HashSet::new();
-                            for line in stdout.lines() {
-                                if !line.starts_with('|') {
-                                    continue;
-                                }
-                                let cols: Vec<&str> = line
-                                    .split('|')
-                                    .map(|s| s.trim())
-                                    .filter(|s| !s.is_empty())
-                                    .collect();
-                                if cols.len() >= 3 && cols[2].eq_ignore_ascii_case("p2p") {
-                                    if let Some(ip) = cols[0].split('/').next() {
-                                        p2p_ips.insert(ip.trim().to_owned());
-                                    }
-                                }
-                            }
-                            for (rd_id, vip) in peer_map {
-                                let clean_ip = vip.split('/').next().unwrap_or("").trim();
-                                if !clean_ip.is_empty() && p2p_ips.contains(clean_ip) {
-                                    verified.insert(rd_id, clean_ip.to_owned());
-                                } else if !clean_ip.is_empty() {
-                                    log::debug!("[CY-ET] skip non-p2p peer={} vip={}", rd_id, clean_ip);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    if let Ok(mut guard) = cache.lock() {
-        *guard = Some((std::time::Instant::now(), verified.clone()));
-    }
-    verified
-}
-
-async fn chuanyue_lookup_easytier_p2p_addr(peer_id: &str) -> Option<String> {
-    #[cfg(windows)]
-    {
-        let pid = peer_id.to_owned();
-        if let Ok(Ok(Some(ip))) = timeout(
-            1500,
-            hbb_common::tokio::task::spawn_blocking(move || {
-                chuanyue_verified_easytier_p2p_map().get(&pid).cloned()
-            }),
-        )
-        .await
-        {
-            return Some(check_port(&ip, RELAY_PORT + 1));
-        }
-    }
-    #[cfg(not(windows))]
-    let _ = peer_id;
-    None
-}
-
-impl Client {"""),
-        ("""                        // Keep the adopted offerer in a guard that stays armed across the race AND""",
-         """                        if !interface.is_force_relay() {
-                            if let Some(et_addr) = chuanyue_lookup_easytier_p2p_addr(&peer).await {
-                                log::info!("[CY-ET] racing verified EasyTier P2P direct candidate: {}", et_addr);
-                                connect_futures.push(
-                                    async move {
-                                        let conn = connect_tcp_local(et_addr, None, 1500).await?;
-                                        Ok((conn, None, "EasyTier-P2P", true))
-                                    }
-                                    .boxed(),
-                                );
-                            }
-                        }
-                        // Keep the adopted offerer in a guard that stays armed across the race AND"""),
-        ("""        // Race a clone of the offerer; the guard retains its own clone so a losing/cancelled race""",
-         """        if !interface.is_force_relay() {
-            if let Some(et_addr) = chuanyue_lookup_easytier_p2p_addr(peer_id).await {
-                log::info!("[CY-ET] racing verified EasyTier P2P direct candidate: {}", et_addr);
-                direct_futures.push(
-                    async move {
-                        let conn = connect_tcp_local(et_addr, None, 1500).await?;
-                        Ok((conn, None, "EasyTier-P2P", true))
-                    }
-                    .boxed(),
-                );
-            }
-        }
-        // Race a clone of the offerer; the guard retains its own clone so a losing/cancelled race"""),
-    ], src)
+    # 4) v21: 已移除 EasyTier 21118 不加密直连竞速（全部走 RustDesk 原生绿盾端到端加密 P2P/中继；内部极速 RDP 独立使用）
 
 
 # ---------------- 图标 ----------------
@@ -7093,6 +6963,16 @@ def apply_v14_domain_migration(src: Path, host: str, legacy_hosts=None):
             config
                 .options
                 .insert("chuanyue-v16-relay-migrated".to_owned(), "Y".to_owned());
+            store = true;
+        }}
+        // chuanyue v21: one-time disable legacy 21118 direct-server so all connections use native E2E encryption
+        if config.options.get("chuanyue-v21-direct-secure-migrated").map(|s| s.as_str()) != Some("Y") {{
+            if config.options.get("direct-server").map(|s| s.as_str()) == Some("Y") {{
+                config.options.insert("direct-server".to_owned(), "N".to_owned());
+            }}
+            config
+                .options
+                .insert("chuanyue-v21-direct-secure-migrated".to_owned(), "Y".to_owned());
             store = true;
         }}"""
     extra = "\n".join(part for part in (domain_code, relay_block) if part)
