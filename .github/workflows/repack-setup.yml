@@ -9,11 +9,11 @@ on:
         required: true
       artifact_name:
         description: "源 Artifact 名称"
-        default: "chuanyue-remote-v21-windows-x64"
+        default: "chuanyue-remote-v22-windows-x64"
         required: true
       app_version:
         description: "安装包版本号"
-        default: "1.5.3-v21"
+        default: "1.5.3-v22"
         required: true
 
 permissions:
@@ -106,7 +106,7 @@ jobs:
 
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: chuanyue-remote-v21-setup-fixed
+          name: chuanyue-remote-v22-setup-fixed
           retention-days: 7
           path: ./out
           if-no-files-found: error

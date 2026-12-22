@@ -55,7 +55,7 @@ ANDROID_APP_ID = "com.chuanyue.remote"
 
 # 版本号自增基线：保留 Cargo.toml=1.5.3（维持协议与 MSI WiX 数字版本兼容），
 # 对 flutter/pubspec.yaml 注入 1.5.3-v<build_num>+<71+build_num>，同步到内置更新器
-CHUANYUE_BUILD = 21
+CHUANYUE_BUILD = 22
 UPSTREAM_BASE_VERSION = "1.5.3"
 UPSTREAM_PUBSPEC_BUILD = 71
 
@@ -67,10 +67,10 @@ DEFAULT_HOST = ""
 # - direct-server=Y    : 同局域网与内置 EasyTier 真 P2P 虚拟网允许 21118 直连
 # - image_quality      : balanced（平衡画质，清晰度够办公且显著降低码率与软编压力）
 # - codec-preference   : auto（v4 已将回落链改为 HW H265 > HW H264 > SW VP8，无硬编走并行 VP8，有硬编自动吃满）
-# - custom-fps         : 24（v13 适配无硬编主机，避免 30fps 强压导致 1388kbps 下队列积压）
+# - custom-fps         : 60（v22 解锁默认 60FPS，对齐 UU 远程流畅度）
 DEFAULT_IMAGE_QUALITY = "balanced"
 DEFAULT_CODEC_PREF = "auto"
-DEFAULT_CUSTOM_FPS = "24"
+DEFAULT_CUSTOM_FPS = "60"
 
 changed = []
 
@@ -6470,7 +6470,7 @@ def apply_v10_performance_clean(src: Path):
                         .map(|n| n.get())
                         .unwrap_or(2);
                     let target = if cpus >= 8 {
-                        auto_t.max(4)
+                        auto_t.max(6)
                     } else if cpus >= 4 {
                         auto_t.max(2)
                     } else {
@@ -6658,6 +6658,8 @@ pub async fn new_direct_udp_for_unverified(
             }
             let floor_fps = std::cmp::min(custom_fps, std::cmp::min(min_decode_fps, 10)).max(6);
             auto_fps = auto_fps.max(floor_fps);"""),
+        ("let mut custom_fps = custom_fps.unwrap_or(30);",
+         "let mut custom_fps = custom_fps.unwrap_or(60);"),
         ("""                self.handler
                     .set_connection_type(is_secured, direct, stream_type); // flutter -> connection_ready""",
          """                log::info!(
@@ -6671,10 +6673,12 @@ pub async fn new_direct_udp_for_unverified(
                     .set_connection_type(is_secured, direct, stream_type); // flutter -> connection_ready"""),
     ], src)
 
-    # 4) 调整被控端 VideoQoS 启动帧率（20fps）与平滑降帧下限（6fps），防 GT 1030 软编积压
+    # 4) v22: 解锁默认 60FPS，提升 VideoQoS 启动帧率（30fps）与最低自动帧率（10fps）
     edit("src/server/video_qos.rs", [
+        ("pub const FPS: u32 = 30;",
+         "pub const FPS: u32 = 60;"),
         ("pub const INIT_FPS: u32 = 15;\nconst MIN_AUTO_FPS: u32 = 5;",
-         "pub const INIT_FPS: u32 = 20;\nconst MIN_AUTO_FPS: u32 = 6;"),
+         "pub const INIT_FPS: u32 = 30;\nconst MIN_AUTO_FPS: u32 = 10;"),
     ], src)
 
     # 5) 一次性迁移旧版遗留 Low 画质与强制 vp8 锁定（libs/hbb_common/src/config.rs）
@@ -6699,6 +6703,20 @@ pub async fn new_direct_udp_for_unverified(
                         .options
                         .insert("chuanyue-v11-migrated".to_owned(), "Y".to_owned());
                     store = true;
+                }
+                if config.options.get("chuanyue-v22-fps60-migrated").map(|s| s.as_str()) != Some("Y") {
+                    if matches!(
+                        config.options.get(keys::OPTION_CUSTOM_FPS).map(|s| s.as_str()),
+                        Some("20") | Some("24")
+                    ) {
+                        config
+                            .options
+                            .insert(keys::OPTION_CUSTOM_FPS.to_owned(), "60".to_owned());
+                    }
+                    config
+                        .options
+                        .insert("chuanyue-v22-fps60-migrated".to_owned(), "Y".to_owned());
+                    store = true;
                 }"""),
         ("""    pub fn load() -> UserDefaultConfig {
         Config::load_::<UserDefaultConfig>("_default")
@@ -6719,6 +6737,22 @@ pub async fn new_direct_udp_for_unverified(
             }
             cfg.options
                 .insert("chuanyue-v11-migrated".to_owned(), "Y".to_owned());
+            cfg.store();
+        }
+        static CHUANYUE_V22_FPS60_DEFAULT_MIGRATED: std::sync::atomic::AtomicBool =
+            std::sync::atomic::AtomicBool::new(false);
+        if !CHUANYUE_V22_FPS60_DEFAULT_MIGRATED.swap(true, std::sync::atomic::Ordering::Relaxed)
+            && cfg.options.get("chuanyue-v22-fps60-migrated").map(|s| s.as_str()) != Some("Y")
+        {
+            if matches!(
+                cfg.options.get(keys::OPTION_CUSTOM_FPS).map(|s| s.as_str()),
+                Some("20") | Some("24")
+            ) {
+                cfg.options
+                    .insert(keys::OPTION_CUSTOM_FPS.to_owned(), "60".to_owned());
+            }
+            cfg.options
+                .insert("chuanyue-v22-fps60-migrated".to_owned(), "Y".to_owned());
             cfg.store();
         }
         cfg
@@ -6774,8 +6808,24 @@ def apply_v13_direct_and_encoder(src: Path, host: str):
         );"""),
     ], src)
 
-    # 3) src/server/video_service.rs：libvpx 码控主动丢帧 VpxNoOutput 不再记为 ERROR 刷屏
+    # 3) src/server/video_service.rs：libvpx 码控主动丢帧 VpxNoOutput 不再记为 ERROR 刷屏 + v22 Windows 编码线程提权
     edit("src/server/video_service.rs", [
+        ("""fn run(vs: VideoService) -> ResultType<()> {
+    let mut _raii = Raii::new(vs.idx, vs.sp.name());""",
+         """fn run(vs: VideoService) -> ResultType<()> {
+    let mut _raii = Raii::new(vs.idx, vs.sp.name());
+    #[cfg(windows)]
+    {
+        extern "system" {
+            fn GetCurrentThread() -> *mut std::ffi::c_void;
+            fn SetThreadPriority(h_thread: *mut std::ffi::c_void, n_priority: i32) -> i32;
+        }
+        // chuanyue v22: raise capture/encode thread priority (THREAD_PRIORITY_ABOVE_NORMAL = 1)
+        unsafe {
+            let ok = SetThreadPriority(GetCurrentThread(), 1);
+            log::info!("[CY-PERF] video thread priority boost above_normal={}", ok != 0);
+        }
+    }"""),
         ("""        Err(e) => {
             vpx_no_output = e.is::<scrap::VpxNoOutput>();
             *encode_fail_counter += 1;
