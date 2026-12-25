@@ -3,10 +3,10 @@
 ; 不影响老板/核心内部电脑已有的 ChuanyueEasyTier 与极速 RDP。
 
 #ifndef APP_VERSION
-  #define APP_VERSION "1.5.3-v21"
+  #define APP_VERSION "1.5.3-v23"
 #endif
 #ifndef CLIENT_EXE
-  #define CLIENT_EXE "..\out\ChuanyueRemote-1.5.3-v21-x86_64.exe"
+  #define CLIENT_EXE "..\out\ChuanyueRemote-1.5.3-v23-x86_64.exe"
 #endif
 #ifndef APP_ICON
   #define APP_ICON "..\res\icon.ico"

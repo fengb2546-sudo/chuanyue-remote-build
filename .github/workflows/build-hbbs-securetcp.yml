@@ -1,0 +1,74 @@
+name: build-hbbs-securetcp
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-hbbs:
+    name: Build hbbs (OSS + PR #706 secure_tcp + v13 WebRTC ICE & UDP/KCP)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config autoconf automake libtool cmake python3
+
+      - name: Checkout branding repo
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          path: brand
+          persist-credentials: false
+
+      - name: Setup pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
+        with:
+          toolchain: "1.81.0"
+
+      - name: Checkout official rustdesk-server and merge pinned PR #706
+        run: |
+          git clone --recursive https://github.com/rustdesk/rustdesk-server.git server-src
+          cd server-src
+          git checkout a04cdde0
+          git submodule update --init --recursive
+          git fetch origin pull/706/head:pr-706
+          GOT_SHA="$(git rev-parse pr-706)"
+          echo "PR #706 HEAD: $GOT_SHA"
+          test "$GOT_SHA" = "60dfed8c3fb80198d99eb085db0a353d28ea4b64"
+          git -c user.name="chuanyue-ci" -c user.email="ci@local" merge --no-edit pr-706
+
+      - name: Apply v13 WebRTC ICE + UDP/KCP punch patch (and verify idempotency)
+        run: |
+          python3 brand/tools/patch_hbbs_udp.py --src server-src
+          python3 brand/tools/patch_hbbs_udp.py --src server-src | tee /tmp/hbbs_patch_r2.log
+          grep -q "改动 0 个文件" /tmp/hbbs_patch_r2.log
+
+      - name: Run library unit, secure_tcp, UDP punch & WebRTC ICE tests
+        working-directory: server-src
+        run: cargo test --lib
+
+      - name: Build release hbbs
+        working-directory: server-src
+        run: |
+          cargo build --release --bin hbbs
+          mkdir -p ../out
+          cp target/release/hbbs ../out/hbbs
+          chmod +x ../out/hbbs
+          echo "=== hbbs --version ==="
+          ../out/hbbs --version || true
+          echo "=== ldd hbbs ==="
+          ldd ../out/hbbs || true
+          cd ../out
+          sha256sum hbbs > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Upload hbbs artifact
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: chuanyue-hbbs-v13-webrtc-linux-amd64
+          path: |
+            out/hbbs
+            out/SHA256SUMS.txt
+          if-no-files-found: error

@@ -80,16 +80,9 @@ redirectdrives:i:1
 
 function Configure-DirectLanFirewall {
     try {
-        $lanCidrs = @($LanCidrsCsv -split "," | ForEach-Object { $_.Trim() } | Where-Object { $_ })
         $ruleName = "Chuanyue-Direct-LAN-Only-TCP"
-        $existing = Get-NetFirewallRule -Name $ruleName -ErrorAction SilentlyContinue
-        if ($existing) { Remove-NetFirewallRule -Name $ruleName -ErrorAction SilentlyContinue }
-        if ($lanCidrs.Count -gt 0) {
-            New-NetFirewallRule -Name $ruleName `
-                -DisplayName "川岳远程-仅限内网直连 (TCP 21118)" `
-                -Direction Inbound -Action Allow -Enabled True `
-                -Protocol TCP -LocalPort 21118 `
-                -RemoteAddress $lanCidrs -Profile Any | Out-Null
+        if (Get-NetFirewallRule -Name $ruleName -ErrorAction SilentlyContinue) {
+            Remove-NetFirewallRule -Name $ruleName -ErrorAction SilentlyContinue
         }
 
         if (Test-Path $CoreExe) {
@@ -314,10 +307,9 @@ function Provision-FromServer {
         current_ipv4 = $curIp
     }
     $reqJson = $reqObj | ConvertTo-Json -Compress
-    $tmpReq = Join-Path $env:TEMP ("cy_req_" + [Guid]::NewGuid().ToString("N") + ".json")
-    $tmpResp = Join-Path $env:TEMP ("cy_resp_" + [Guid]::NewGuid().ToString("N") + ".json")
+    $tmpResp = Join-Path $InstallDir ("cy_resp_" + [Guid]::NewGuid().ToString("N") + ".json")
     try {
-        Write-Utf8NoBom -Path $tmpReq -Text $reqJson
+        icacls $InstallDir /inheritance:r /grant:r "SYSTEM:(OI)(CI)(F)" "Administrators:(OI)(CI)(F)" "Users:(RX)" | Out-Null
         $curlArgs = @(
             "--noproxy", "*",
             "-sS",
@@ -330,10 +322,10 @@ function Provision-FromServer {
             $curlArgs += @("-H", ("Authorization: Bearer " + $Token))
         }
         $curlArgs += @(
-            "--data-binary", ("@" + $tmpReq),
+            "--data-binary", "@-",
             $ProvisionUrl
         )
-        $httpCode = (& curl.exe @curlArgs) | Out-String
+        $httpCode = ($reqJson | & curl.exe @curlArgs) | Out-String
         $httpCode = $httpCode.Trim()
         if (-not (Test-Path $tmpResp)) {
             return @{ Ok = $false; Error = "网络请求未收到响应" }
@@ -357,7 +349,7 @@ function Provision-FromServer {
         Write-Log "Provision exception: $($_.Exception.Message)"
         return @{ Ok = $false; Error = $_.Exception.Message }
     } finally {
-        Remove-Item -Path $tmpReq, $tmpResp -Force -ErrorAction SilentlyContinue
+        Remove-Item -Path $tmpResp -Force -ErrorAction SilentlyContinue
     }
 }
 

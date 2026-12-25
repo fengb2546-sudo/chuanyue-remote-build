@@ -9,11 +9,11 @@ on:
         required: true
       artifact_name:
         description: "源 Artifact 名称"
-        default: "chuanyue-remote-v22-windows-x64"
+        default: "chuanyue-remote-v23-windows-x64"
         required: true
       app_version:
         description: "安装包版本号"
-        default: "1.5.3-v22"
+        default: "1.5.3-v23"
         required: true
 
 permissions:
@@ -33,15 +33,20 @@ jobs:
       - name: Download compiled Windows client exe
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_RUN_ID: ${{ inputs.source_run_id }}
+          INPUT_ARTIFACT_NAME: ${{ inputs.artifact_name }}
         run: |
           $ErrorActionPreference = "Stop"
+          if ($env:INPUT_RUN_ID -notmatch '^\d+$') { throw "Invalid source_run_id: must be digits only" }
           New-Item -ItemType Directory -Path downloaded, out -Force | Out-Null
-          gh run download ${{ inputs.source_run_id }} -R ${{ github.repository }} -n ${{ inputs.artifact_name }} -D downloaded
+          gh run download $env:INPUT_RUN_ID -R $env:GITHUB_REPOSITORY -n $env:INPUT_ARTIFACT_NAME -D downloaded
           $client = Get-ChildItem -Path downloaded -Recurse -File -Filter "ChuanyueRemote-*-x86_64.exe" | Select-Object -First 1
           if (-not $client) { throw "Client exe not found in downloaded artifact" }
           Copy-Item $client.FullName -Destination "out\ChuanyueRemote-client.exe" -Force
 
       - name: Verify setup-standard.ps1 (UTF-8 BOM) and Package Standard Setup.exe
+        env:
+          INPUT_APP_VERSION: ${{ inputs.app_version }}
         run: |
           $ErrorActionPreference = "Stop"
           [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
@@ -89,15 +94,17 @@ jobs:
             Copy-Item $islSrc -Destination $islDest -Force
           }
 
+          $appVer = $env:INPUT_APP_VERSION
+          if ($appVer -notmatch '^[a-zA-Z0-9._-]+$') { throw "Invalid app_version format" }
           $clientExe = (Resolve-Path "out\ChuanyueRemote-client.exe").Path
           $appIcon = (Resolve-Path "brand\installer\app.ico").Path
           $outDir = (Resolve-Path "out").Path
           $issPath = (Resolve-Path "brand\installer\chuanyue-standard.iss").Path
-          & $iscc "/DAPP_VERSION=${{ inputs.app_version }}" "/DCLIENT_EXE=$clientExe" "/DAPP_ICON=$appIcon" "/DOUT_DIR=$outDir" $issPath
+          & $iscc "/DAPP_VERSION=$appVer" "/DCLIENT_EXE=$clientExe" "/DAPP_ICON=$appIcon" "/DOUT_DIR=$outDir" $issPath
           if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit code $LASTEXITCODE" }
 
           Remove-Item "out\ChuanyueRemote-client.exe" -Force
-          $setupExe = Join-Path $outDir ("ChuanyueRemote-" + "${{ inputs.app_version }}" + "-Setup.exe")
+          $setupExe = Join-Path $outDir ("ChuanyueRemote-" + $appVer + "-Setup.exe")
           if (-not (Test-Path $setupExe) -or ((Get-Item $setupExe).Length -lt 18MB)) { throw "Standard setup installer missing or too small" }
 
       - name: Checksums
@@ -106,7 +113,7 @@ jobs:
 
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: chuanyue-remote-v22-setup-fixed
+          name: chuanyue-remote-v23-setup-fixed
           retention-days: 7
           path: ./out
           if-no-files-found: error

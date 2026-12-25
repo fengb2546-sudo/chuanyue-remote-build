@@ -1,4 +1,4 @@
-# 川岳远程 v22（RustDesk 1.5.3 解锁默认 60FPS + 清理旧 20/24FPS 锁定 + Windows 编码线程提权 + 8核+ VP8 6线程下限 + 继承 v21/v20/v19/v18/v17/v16 全部能力）编译：Windows x64 + Android arm64
+# 川岳远程 v23（RustDesk 1.5.3 解锁默认 60FPS + 清理旧 20/24FPS 锁定 + Windows 编码线程提权 + 8核+ VP8 6线程下限 + 继承 v21/v20/v19/v18/v17/v16 全部能力）编译：Windows x64 + Android arm64
 # 相比 v2 的改动：
 #   1. 服务端域名与公钥改为通过 GitHub Secrets 传入（CHUANYUE_SERVER_HOST / CHUANYUE_PUB_KEY），仓库内不存敏感常量
 #   2. 内置 api-server、enable-udp-punch=Y、direct-server=Y、4MB UDP 缓冲及自动硬编/并行 VP8 30fps 预设
@@ -255,7 +255,7 @@ jobs:
           python3 ./generate.py -f ../../rustdesk/ -o . -e ../../rustdesk/${APP_NAME}.exe
           popd
           mkdir -p ./out
-          mv ./target/release/rustdesk-portable-packer.exe ./out/${APP_NAME}-${UPSTREAM_TAG}-v22-x86_64.exe
+          mv ./target/release/rustdesk-portable-packer.exe ./out/${APP_NAME}-${UPSTREAM_TAG}-v23-x86_64.exe
       - uses: microsoft/setup-msbuild@6fb02220983dee41ce7ae257b6f4d8f9bf5ed4ce # v2
       - name: Build msi (可选，失败不影响 exe)
         continue-on-error: true
@@ -265,7 +265,7 @@ jobs:
           nuget restore msi.sln
           msbuild msi.sln -p:Configuration=Release -p:Platform=x64 /p:TargetVersion=Windows10
           $msi = Get-ChildItem ./Package/bin/*/Release/en-us/Package.msi | Select-Object -First 1
-          mv $msi.FullName ../../out/${{ env.APP_NAME }}-${{ env.UPSTREAM_TAG }}-v22-x86_64.msi
+          mv $msi.FullName ../../out/${{ env.APP_NAME }}-${{ env.UPSTREAM_TAG }}-v23-x86_64.msi
           popd
       - name: Build Pure Chinese Standard Setup Wizard (Inno Setup, Zero EasyTier)
         run: |
@@ -305,20 +305,38 @@ jobs:
             throw "setup-standard.ps1 failed PowerShell 5.1 syntax check ($($parseErrs.Count) errors)"
           }
           Write-Host "setup-standard.ps1 UTF-8 BOM + PS 5.1 parse check PASSED."
-          $clientExe = (Resolve-Path ("out\" + $env:APP_NAME + "-" + $env:UPSTREAM_TAG + "-v22-x86_64.exe")).Path
+          $clientExe = (Resolve-Path ("out\" + $env:APP_NAME + "-" + $env:UPSTREAM_TAG + "-v23-x86_64.exe")).Path
           $appIcon = (Resolve-Path "res\icon.ico").Path
           $outDir = (Resolve-Path "out").Path
           $issPath = (Resolve-Path "brand\installer\chuanyue-standard.iss").Path
-          & $iscc "/DAPP_VERSION=1.5.3-v22" "/DCLIENT_EXE=$clientExe" "/DAPP_ICON=$appIcon" "/DOUT_DIR=$outDir" $issPath
+          & $iscc "/DAPP_VERSION=1.5.3-v23" "/DCLIENT_EXE=$clientExe" "/DAPP_ICON=$appIcon" "/DOUT_DIR=$outDir" $issPath
           if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit code $LASTEXITCODE" }
-          $setupExe = Join-Path $outDir ($env:APP_NAME + "-" + $env:UPSTREAM_TAG + "-v22-Setup.exe")
+          $setupExe = Join-Path $outDir ($env:APP_NAME + "-" + $env:UPSTREAM_TAG + "-v23-Setup.exe")
           if (-not (Test-Path $setupExe) -or ((Get-Item $setupExe).Length -lt 18MB)) { throw "Standard setup installer missing or too small" }
-      - name: Checksums
+      - name: Generate latest.json.template with SHA-256 and Checksums
         shell: bash
-        run: cd out && sha256sum * | tee SHA256SUMS.txt
+        env:
+          PUB_HOST: ${{ inputs.server_host || secrets.CHUANYUE_SERVER_HOST }}
+        run: |
+          cd out
+          SETUP_FILE="${APP_NAME}-${UPSTREAM_TAG}-v23-Setup.exe"
+          SETUP_SHA="$(sha256sum "$SETUP_FILE" | awk '{print $1}')"
+          cat > latest.json.template <<JSONEOF
+          {
+            "build": 23,
+            "windows_build": 23,
+            "android_build": 23,
+            "version": "${UPSTREAM_TAG}-v23",
+            "windows_exe_url": "https://${PUB_HOST}/releases/${SETUP_FILE}",
+            "windows_sha256": "${SETUP_SHA}",
+            "android_apk_url": "https://${PUB_HOST}/releases/${APP_NAME}-${UPSTREAM_TAG}-v23-controller-aarch64.apk",
+            "notes": "v23 安全加固与 i5-10400F 满载 60FPS 流畅度优化版"
+          }
+          JSONEOF
+          sha256sum * | tee SHA256SUMS.txt
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: chuanyue-remote-v22-windows-x64
+          name: chuanyue-remote-v23-windows-x64
           retention-days: 7
           path: ./out
           if-no-files-found: error
@@ -449,14 +467,15 @@ jobs:
           mkdir -p ./flutter/android/app/src/main/jniLibs/arm64-v8a
           cp ${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so ./flutter/android/app/src/main/jniLibs/arm64-v8a/
           cp ./target/$TARGET/release/liblibrustdesk.so ./flutter/android/app/src/main/jniLibs/arm64-v8a/librustdesk.so
+          ${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip --strip-unneeded ./flutter/android/app/src/main/jniLibs/arm64-v8a/librustdesk.so ./flutter/android/app/src/main/jniLibs/arm64-v8a/libc++_shared.so
           pushd flutter
           flutter build apk --release --target-platform android-arm64 --split-per-abi
           popd
           mkdir -p out
           if [ "$ANDROID_CONTROLLER_ONLY" = "true" ]; then
-            APK_NAME="${APP_NAME}-${UPSTREAM_TAG}-v22-controller-aarch64.apk"
+            APK_NAME="${APP_NAME}-${UPSTREAM_TAG}-v23-controller-aarch64.apk"
           else
-            APK_NAME="${APP_NAME}-${UPSTREAM_TAG}-v22-aarch64.apk"
+            APK_NAME="${APP_NAME}-${UPSTREAM_TAG}-v23-aarch64.apk"
           fi
           mv flutter/build/app/outputs/flutter-apk/app-arm64-v8a-release.apk "out/${APK_NAME}"
           rm -f flutter/android/app/chuanyue-release.p12 flutter/android/key.properties
@@ -495,6 +514,7 @@ jobs:
               "SYSTEM_ALERT_WINDOW",
               "RECEIVE_BOOT_COMPLETED",
               "REQUEST_IGNORE_BATTERY_OPTIMIZATIONS",
+              "RECORD_AUDIO",
               "InputService",
               "MainService",
               "FloatingWindowService",
@@ -508,9 +528,13 @@ jobs:
           PYEOF
           fi
           cd out && sha256sum * | tee SHA256SUMS.txt
+      - name: Always scrub signing secrets from workspace
+        if: always()
+        run: |
+          rm -f flutter/android/app/chuanyue-release.p12 flutter/android/key.properties
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: ${{ inputs.android_controller_only && 'chuanyue-remote-v22-android-controller-arm64' || 'chuanyue-remote-v22-android-arm64' }}
+          name: ${{ inputs.android_controller_only && 'chuanyue-remote-v23-android-controller-arm64' || 'chuanyue-remote-v23-android-arm64' }}
           retention-days: 7
           path: ./out
           if-no-files-found: error
