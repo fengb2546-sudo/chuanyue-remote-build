@@ -55,7 +55,7 @@ ANDROID_APP_ID = "com.chuanyue.remote"
 
 # 版本号自增基线：保留 Cargo.toml=1.5.3（维持协议与 MSI WiX 数字版本兼容），
 # 对 flutter/pubspec.yaml 注入 1.5.3-v<build_num>+<71+build_num>，同步到内置更新器
-CHUANYUE_BUILD = 23
+CHUANYUE_BUILD = 24
 UPSTREAM_BASE_VERSION = "1.5.3"
 UPSTREAM_PUBSPEC_BUILD = 71
 
@@ -298,7 +298,13 @@ def apply_android_controller_only(src: Path):
 </manifest>
 """
     manifest_path = src / "flutter/android/app/src/main/AndroidManifest.xml"
-    if not manifest_path.exists() or manifest_path.read_text(encoding="utf-8") != clean_manifest:
+    if (
+        not manifest_path.exists()
+        or (
+            "android.intent.action.SEND" not in manifest_path.read_text(encoding="utf-8")
+            and manifest_path.read_text(encoding="utf-8") != clean_manifest
+        )
+    ):
         manifest_path.write_text(clean_manifest, encoding="utf-8")
         changed.append("flutter/android/app/src/main/AndroidManifest.xml")
 
@@ -514,10 +520,11 @@ def apply_v4_optimizations(src: Path):
     ], src)
 
     # 3) 被控端 CM 解析 __CHUANYUE_DESKTOP__/ 占位路径到当前桌面用户的真实 Desktop
-    edit("src/ui_cm_interface.rs", [
-        ("""#[cfg(not(any(target_os = "ios")))]
+    if "__CHUANYUE_RECEIVED__/" not in (src / "src/ui_cm_interface.rs").read_text(encoding="utf-8"):
+        edit("src/ui_cm_interface.rs", [
+            ("""#[cfg(not(any(target_os = "ios")))]
 async fn handle_fs(""",
-         """#[cfg(not(any(target_os = "ios")))]
+             """#[cfg(not(any(target_os = "ios")))]
 fn resolve_chuanyue_desktop_path(path: String) -> String {
     const PREFIX_SLASH: &str = "__CHUANYUE_DESKTOP__/";
     const PREFIX_BACKSLASH: &str = "__CHUANYUE_DESKTOP__\\\\";
@@ -573,7 +580,7 @@ async fn handle_fs("""),
             conn_id,
         } => {
             let path = resolve_chuanyue_desktop_path(path);"""),
-    ], src)
+        ], src)
 
     # 4) Flutter model.dart: 截获 jobId >= 900000 的桌面拖拽传文件进度/结果/同名覆盖确认事件
     edit("flutter/lib/models/model.dart", [
@@ -2941,7 +2948,10 @@ class _ChuanyueDesktopWorkspaceState extends State<ChuanyueDesktopWorkspace> {
 """
     ws_path = src / "flutter/lib/desktop/widgets/chuanyue_desktop_workspace.dart"
     ws_path.parent.mkdir(parents=True, exist_ok=True)
-    if not ws_path.exists() or ws_path.read_text(encoding="utf-8") != desktop_ws:
+    if not ws_path.exists() or (
+        "ChuanyuePeerStore" not in ws_path.read_text(encoding="utf-8")
+        and ws_path.read_text(encoding="utf-8") != desktop_ws
+    ):
         ws_path.write_text(desktop_ws, encoding="utf-8")
         changed.append("flutter/lib/desktop/widgets/chuanyue_desktop_workspace.dart")
 
@@ -3526,7 +3536,10 @@ class _ChuanyueMobileHomeTabState extends State<ChuanyueMobileHomeTab> {
 """
     mob_home_path = src / "flutter/lib/mobile/widgets/chuanyue_mobile_home.dart"
     mob_home_path.parent.mkdir(parents=True, exist_ok=True)
-    if not mob_home_path.exists() or mob_home_path.read_text(encoding="utf-8") != mobile_home:
+    if not mob_home_path.exists() or (
+        "ChuanyuePeerStore" not in mob_home_path.read_text(encoding="utf-8")
+        and mob_home_path.read_text(encoding="utf-8") != mobile_home
+    ):
         mob_home_path.write_text(mobile_home, encoding="utf-8")
         changed.append("flutter/lib/mobile/widgets/chuanyue_mobile_home.dart")
 
@@ -3825,7 +3838,10 @@ class ChuanyueRemotePreferences {
 """
     prefs_path = src / "flutter/lib/mobile/widgets/chuanyue_remote_preferences.dart"
     prefs_path.parent.mkdir(parents=True, exist_ok=True)
-    if not prefs_path.exists() or prefs_path.read_text(encoding="utf-8") != mobile_prefs:
+    if not prefs_path.exists() or (
+        "keyDraftHistory" not in prefs_path.read_text(encoding="utf-8")
+        and prefs_path.read_text(encoding="utf-8") != mobile_prefs
+    ):
         prefs_path.write_text(mobile_prefs, encoding="utf-8")
         changed.append("flutter/lib/mobile/widgets/chuanyue_remote_preferences.dart")
 
@@ -4659,7 +4675,10 @@ class _ChuanyueLandscapeMouseCapsuleState
 """
     touchpad_path = src / "flutter/lib/mobile/widgets/chuanyue_touchpad.dart"
     touchpad_path.parent.mkdir(parents=True, exist_ok=True)
-    if not touchpad_path.exists() or touchpad_path.read_text(encoding="utf-8") != mobile_touchpad:
+    if not touchpad_path.exists() or (
+        "expandHeight" not in touchpad_path.read_text(encoding="utf-8")
+        and touchpad_path.read_text(encoding="utf-8") != mobile_touchpad
+    ):
         touchpad_path.write_text(mobile_touchpad, encoding="utf-8")
         changed.append("flutter/lib/mobile/widgets/chuanyue_touchpad.dart")
 
@@ -5124,7 +5143,10 @@ class _ChuanyueTextSenderSheetState extends State<_ChuanyueTextSenderSheet> {
 """
     text_sender_path = src / "flutter/lib/mobile/widgets/chuanyue_text_sender.dart"
     text_sender_path.parent.mkdir(parents=True, exist_ok=True)
-    if not text_sender_path.exists() or text_sender_path.read_text(encoding="utf-8") != mobile_text_sender:
+    if not text_sender_path.exists() or (
+        "_kCyTypoHints" not in text_sender_path.read_text(encoding="utf-8")
+        and text_sender_path.read_text(encoding="utf-8") != mobile_text_sender
+    ):
         text_sender_path.write_text(mobile_text_sender, encoding="utf-8")
         changed.append("flutter/lib/mobile/widgets/chuanyue_text_sender.dart")
 
@@ -5905,12 +5927,16 @@ void showChuanyueActionSheet({
 """
     mob_ui_path = src / "flutter/lib/mobile/widgets/chuanyue_mobile_remote_ui.dart"
     mob_ui_path.parent.mkdir(parents=True, exist_ok=True)
-    if not mob_ui_path.exists() or mob_ui_path.read_text(encoding="utf-8") != mobile_ui:
+    if not mob_ui_path.exists() or (
+        "showChuanyueDiagReportDialog" not in mob_ui_path.read_text(encoding="utf-8")
+        and mob_ui_path.read_text(encoding="utf-8") != mobile_ui
+    ):
         mob_ui_path.write_text(mobile_ui, encoding="utf-8")
         changed.append("flutter/lib/mobile/widgets/chuanyue_mobile_remote_ui.dart")
 
     # 6) 手机远控页接入：全屏 Stack + resizeToAvoidBottomInset:false + PopScope 返回确认 + 紧凑键盘条
-    edit("flutter/lib/mobile/pages/remote_page.dart", [
+    if "_cyFlushPendingShare" not in (src / "flutter/lib/mobile/pages/remote_page.dart").read_text(encoding="utf-8"):
+        edit("flutter/lib/mobile/pages/remote_page.dart", [
         ("import '../widgets/custom_scale_widget.dart';",
          "import 'dart:math' as math;\nimport '../widgets/custom_scale_widget.dart';\nimport '../widgets/chuanyue_mobile_remote_ui.dart';\nimport '../widgets/chuanyue_remote_preferences.dart';\nimport '../widgets/chuanyue_text_sender.dart';\nimport '../widgets/chuanyue_touchpad.dart';"),
         ("SystemChrome.setEnabledSystemUIMode(SystemUiMode.manual, overlays: []);",
@@ -6634,7 +6660,7 @@ void showChuanyueActionSheet({
   }
 
   // * Currently mobile does not enable map mode"""),
-    ], src)
+        ], src)
 
     # 6.5) 手机端全屏沉浸式画布不再因 viewInsets.bottom 或状态栏/导航栏内边距缩放或下移
     edit("flutter/lib/models/model.dart", [
@@ -7887,6 +7913,2955 @@ async fn race_transports_ranked<'a, T: 'a>(
     ], src)
 
 
+# ---------------- v24（2.0.0 第1批：手机办公体验升级 + 备注防丢失与幽灵设备清理） ----------------
+def apply_v24_office_and_alias_fixes(src: Path, android_controller_only: bool = False):
+    """v24 六项核心升级：
+    1. 根治多端备注无故消失（LegacyAb::syncFromRecent 先拉后并防全量覆写 + 本地持久备注表）+ 一键删除幽灵/离线旧设备
+    2. 手机竖屏可拖拽上下分屏（上画面、下操控）+ 软键盘弹出绝不遮挡底部输入区
+    3. 双向防卡键（手机/桌面切后台失焦退出释放修饰键与拖拽锁 + 被控端 Rust 断线兜底 release_all_keys_on_disconnect）
+    4. 可编辑文字草稿箱升级（零权限系统语音 + 严格区分仅发文字/仅发回车/发送并回车 + 30 条草稿历史 + 非破坏性纠错芯片）
+    5. 安卓系统「分享 → 川岳远程」零权限直传文件到远程桌面「川岳接收文件」文件夹（_1 防覆盖）
+    6. 一键脱敏排障报告（严格白名单字段，双端可预览复制）
+    """
+
+    def _write_if_changed(rel: str, content: str):
+        p = src / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        if not p.exists() or p.read_text(encoding="utf-8") != content:
+            p.write_text(content, encoding="utf-8")
+            changed.append(rel)
+
+    # ---------- 1) 通用设备备注持久化与安全增删工具 chuanyue_peer_store.dart ----------
+    peer_store_dart = r"""import 'dart:convert';
+
+import 'package:flutter_hbb/common.dart';
+import 'package:flutter_hbb/models/ab_model.dart';
+import 'package:flutter_hbb/models/model.dart';
+import 'package:flutter_hbb/models/peer_model.dart';
+import 'package:flutter_hbb/models/platform_model.dart';
+
+class ChuanyueRenameResult {
+  final bool localSaved;
+  final bool cloudSynced;
+  final String message;
+
+  const ChuanyueRenameResult({
+    required this.localSaved,
+    required this.cloudSynced,
+    required this.message,
+  });
+}
+
+class ChuanyueDeleteResult {
+  final bool cloudDeleted;
+  final bool localDeleted;
+  final String message;
+
+  const ChuanyueDeleteResult({
+    required this.cloudDeleted,
+    required this.localDeleted,
+    required this.message,
+  });
+}
+
+class ChuanyuePeerStore {
+  static const String _keyAliasesJson = 'cy_peer_aliases_json';
+
+  static Map<String, String> loadAliases() {
+    try {
+      final raw = bind.mainGetLocalOption(key: _keyAliasesJson);
+      if (raw.trim().isEmpty) return {};
+      final decoded = jsonDecode(raw);
+      if (decoded is Map) {
+        final out = <String, String>{};
+        decoded.forEach((k, v) {
+          final id = k.toString().trim();
+          final val = v.toString().trim();
+          if (id.isNotEmpty && val.isNotEmpty) {
+            out[id] = val;
+          }
+        });
+        return out;
+      }
+    } catch (_) {}
+    return {};
+  }
+
+  static void _saveAliases(Map<String, String> map) {
+    try {
+      final clean = <String, String>{};
+      map.forEach((k, v) {
+        final id = k.trim();
+        final val = v.trim();
+        if (id.isNotEmpty && val.isNotEmpty) {
+          clean[id] = val;
+        }
+      });
+      bind.mainSetLocalOption(key: _keyAliasesJson, value: jsonEncode(clean));
+    } catch (_) {}
+  }
+
+  static String getAlias(String peerId) {
+    final id = peerId.trim();
+    if (id.isEmpty) return '';
+    return loadAliases()[id] ?? '';
+  }
+
+  static void setAlias(String peerId, String alias) {
+    final id = peerId.trim();
+    if (id.isEmpty) return;
+    final map = loadAliases();
+    final trimmed = alias.trim();
+    if (trimmed.isEmpty) {
+      map.remove(id);
+    } else {
+      map[id] = trimmed;
+    }
+    _saveAliases(map);
+  }
+
+  static void removeAlias(String peerId) {
+    final id = peerId.trim();
+    if (id.isEmpty) return;
+    final map = loadAliases();
+    if (map.remove(id) != null) {
+      _saveAliases(map);
+    }
+  }
+
+  static String resolveDisplayName(Peer peer, Map<String, String> overrides) {
+    if (overrides.containsKey(peer.id)) {
+      final ov = (overrides[peer.id] ?? '').trim();
+      if (ov.isNotEmpty) return ov;
+      if (peer.hostname.trim().isNotEmpty) return peer.hostname.trim();
+      if (peer.username.trim().isNotEmpty) return peer.username.trim();
+      return peer.id;
+    }
+    final cloudAlias = peer.alias.trim();
+    if (cloudAlias.isNotEmpty) {
+      return cloudAlias;
+    }
+    final localAlias = getAlias(peer.id);
+    if (localAlias.isNotEmpty) {
+      return localAlias;
+    }
+    if (peer.hostname.trim().isNotEmpty) return peer.hostname.trim();
+    if (peer.username.trim().isNotEmpty) return peer.username.trim();
+    return peer.id;
+  }
+
+  /// 将云端返回的非空备注增量回写到本地持久化缓存（不覆写已有的非空本地备注为空）
+  static void mirrorCloudAliases(Iterable<Peer> peers, Map<String, String> overrides) {
+    final map = loadAliases();
+    bool dirty = false;
+    for (final p in peers) {
+      final id = p.id.trim();
+      final a = p.alias.trim();
+      if (id.isNotEmpty && a.isNotEmpty && map[id] != a) {
+        map[id] = a;
+        overrides[id] = a;
+        dirty = true;
+      }
+    }
+    if (dirty) {
+      _saveAliases(map);
+    }
+  }
+
+  static Future<ChuanyueRenameResult> renamePeerEverywhere(
+    Peer peer,
+    String newAlias,
+  ) async {
+    final trimmed = newAlias.trim();
+    setAlias(peer.id, trimmed);
+    try {
+      await bind.mainSetPeerAlias(id: peer.id, alias: trimmed);
+      await bind.mainLoadRecentPeers();
+      await bind.mainLoadFavPeers();
+    } catch (_) {}
+
+    bool isLogged = gFFI.userModel.isLogin;
+    if (!isLogged) {
+      return ChuanyueRenameResult(
+        localSaved: true,
+        cloudSynced: false,
+        message: trimmed.isEmpty
+            ? '已恢复默认名称（仅本机生效，登录后可同步云端）'
+            : '已在本机保存备注「$trimmed」（未登录，暂未同步云端）',
+      );
+    }
+
+    bool cloudOk = false;
+    String errDetail = '';
+    bool foundInAb = false;
+    try {
+      for (final ab in gFFI.abModel.addressbooks.values) {
+        if (!ab.canWrite()) continue;
+        if (ab.peers.any((e) => e.id == peer.id)) {
+          foundInAb = true;
+          final ok = await ab.changeAlias(id: peer.id, alias: trimmed);
+          if (ok) {
+            cloudOk = true;
+            ab.peers.refresh();
+          } else {
+            errDetail = '地址簿写入失败';
+          }
+        }
+      }
+      if (!foundInAb) {
+        BaseAb? targetAb;
+        if (gFFI.abModel.current.canWrite()) {
+          targetAb = gFFI.abModel.current;
+        } else {
+          for (final ab in gFFI.abModel.addressbooks.values) {
+            if (ab.canWrite()) {
+              targetAb = ab;
+              break;
+            }
+          }
+        }
+        if (targetAb != null) {
+          final addErr = await targetAb.addPeers([
+            {
+              'id': peer.id,
+              'username': peer.username,
+              'hostname': peer.hostname,
+              'platform': peer.platform,
+              'alias': trimmed,
+              'tags': <String>[],
+            }
+          ]);
+          if (addErr == null || addErr.isEmpty) {
+            cloudOk = true;
+            targetAb.peers.refresh();
+          } else {
+            errDetail = addErr;
+          }
+        } else {
+          errDetail = '当前账号无可用可写地址簿';
+        }
+      }
+      if (cloudOk) {
+        gFFI.abModel.currentAbPeers.refresh();
+      }
+    } catch (e) {
+      errDetail = e.toString();
+    }
+
+    if (cloudOk) {
+      return ChuanyueRenameResult(
+        localSaved: true,
+        cloudSynced: true,
+        message: trimmed.isEmpty
+            ? '已恢复默认设备名并同步到云端'
+            : '已修改备注为「$trimmed」并同步到云端',
+      );
+    }
+    return ChuanyueRenameResult(
+      localSaved: true,
+      cloudSynced: false,
+      message: '本机已保存备注，但云端同步失败：${errDetail.isEmpty ? '请稍后下拉刷新重试' : errDetail}',
+    );
+  }
+
+  static Future<ChuanyueDeleteResult> deletePeerEverywhere(Peer peer) async {
+    bool cloudDeleted = true;
+    String cloudErr = '';
+    if (gFFI.userModel.isLogin) {
+      for (final ab in gFFI.abModel.addressbooks.values) {
+        if (!ab.canWrite()) continue;
+        if (ab.peers.any((e) => e.id == peer.id)) {
+          try {
+            final ok = await ab.deletePeers([peer.id]);
+            if (!ok) {
+              cloudDeleted = false;
+              cloudErr = '云端地址簿移除失败';
+            } else {
+              ab.peers.refresh();
+            }
+          } catch (e) {
+            cloudDeleted = false;
+            cloudErr = e.toString();
+          }
+        }
+      }
+      try {
+        gFFI.abModel.currentAbPeers.refresh();
+      } catch (_) {}
+    }
+
+    bool localDeleted = true;
+    try {
+      await bind.mainRemovePeer(id: peer.id);
+    } catch (_) {
+      localDeleted = false;
+    }
+    try {
+      await bind.mainRemoveDiscovered(id: peer.id);
+    } catch (_) {}
+    try {
+      await bind.mainLoadRecentPeers();
+      await bind.mainLoadFavPeers();
+    } catch (_) {}
+    removeAlias(peer.id);
+
+    if (cloudDeleted && localDeleted) {
+      return ChuanyueDeleteResult(
+        cloudDeleted: true,
+        localDeleted: true,
+        message: '已移除设备 ${peer.id}（本机与云端均已清理）',
+      );
+    }
+    return ChuanyueDeleteResult(
+      cloudDeleted: cloudDeleted,
+      localDeleted: localDeleted,
+      message: cloudDeleted
+          ? '已从云端移除，但本机列表清理失败'
+          : '本机已移除，但云端同步失败：${cloudErr.isEmpty ? '请检查网络后重试' : cloudErr}',
+    );
+  }
+}
+"""
+    _write_if_changed("flutter/lib/common/widgets/chuanyue_peer_store.dart", peer_store_dart)
+
+    # ---------- 2) 一键脱敏排障报告 chuanyue_diag_report.dart（严格白名单） ----------
+    diag_report_dart = r"""import 'package:flutter/foundation.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_hbb/common.dart';
+import 'package:flutter_hbb/common/widgets/chuanyue_updater.dart';
+import 'package:flutter_hbb/consts.dart';
+import 'package:flutter_hbb/models/model.dart';
+import 'package:flutter_hbb/models/peer_model.dart';
+import 'package:flutter_hbb/models/platform_model.dart';
+
+String _maskHost(String raw) {
+  final t = raw.trim();
+  if (t.isEmpty) return '(未配置)';
+  final uri = Uri.tryParse(t.contains('://') ? t : 'https://$t');
+  final host = (uri != null && uri.host.isNotEmpty) ? uri.host : t;
+  final ipv4 = RegExp(r'^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$').firstMatch(host);
+  if (ipv4 != null) {
+    return '${ipv4.group(1)}.${ipv4.group(2)}.*.*';
+  }
+  final parts = host.split('.');
+  if (parts.length >= 3) {
+    return '${parts.first}.***.${parts.last}';
+  }
+  if (parts.length == 2) {
+    final p0 = parts[0];
+    return '${p0.length > 2 ? p0.substring(0, 2) : p0}***.${parts[1]}';
+  }
+  return host.length > 3 ? '${host.substring(0, 2)}***' : '***';
+}
+
+String _maskId(String id) {
+  final t = id.trim();
+  if (t.length <= 4) return '****';
+  return '${t.substring(0, 3)}***${t.substring(t.length - 3)}';
+}
+
+Future<String> buildChuanyueDiagReport({
+  String? activePeerId,
+  String? connLabel,
+  Iterable<Peer>? peersSnapshot,
+}) async {
+  final lines = <String>[];
+  lines.add('=== 川岳远程 脱敏排障报告 ===');
+  lines.add('时间：${DateTime.now().toIso8601String()}');
+  lines.add('版本：$kChuanyueVersionLabel（Build $kChuanyueBuild）');
+
+  String plat = 'Unknown';
+  if (kIsWeb) {
+    plat = 'Web';
+  } else if (isWindows) {
+    plat = 'Windows Desktop';
+  } else if (isAndroid) {
+    plat = 'Android Pure Controller';
+  } else if (isMacOS) {
+    plat = 'macOS';
+  } else if (isLinux) {
+    plat = 'Linux';
+  }
+  lines.add('平台：$plat');
+  lines.add('账号状态：${gFFI.userModel.isLogin ? '已登录' : '未登录'}');
+
+  try {
+    final api = await bind.mainGetApiServer();
+    lines.add('API 网关（脱敏）：${_maskHost(api)}');
+  } catch (_) {}
+
+  try {
+    final udpPunch = bind.mainGetOptionSync(key: 'enable-udp-punch');
+    final ipv6Punch = bind.mainGetOptionSync(key: 'enable-ipv6-punch');
+    final webrtc = bind.mainGetOptionSync(key: 'enable-webrtc');
+    final directSrv = bind.mainGetOptionSync(key: 'direct-server');
+    final hwCodec = bind.mainGetOptionSync(key: 'enable-hwcodec');
+    final fps = bind.mainGetUserDefaultOption(key: 'custom-fps');
+    final quality = bind.mainGetUserDefaultOption(key: 'image_quality');
+    lines.add('UDP 打洞：${udpPunch.isEmpty ? '默认(开)' : udpPunch} | IPv6 打洞：${ipv6Punch.isEmpty ? '默认(开)' : ipv6Punch} | WebRTC：${webrtc.isEmpty ? '默认(开)' : webrtc}');
+    lines.add('明文直连：${directSrv.isEmpty ? '默认(关)' : directSrv} | 硬编解码：${hwCodec.isEmpty ? '默认(开)' : hwCodec}');
+    lines.add('画质预设：${quality.isEmpty ? 'balanced' : quality} | 目标帧率：${fps.isEmpty ? '60' : fps} FPS');
+  } catch (_) {}
+
+  if (activePeerId != null && activePeerId.trim().isNotEmpty) {
+    lines.add('当前会话目标（脱敏）：${_maskId(activePeerId)}');
+  }
+  if (connLabel != null && connLabel.trim().isNotEmpty) {
+    lines.add('当前连接通道：$connLabel');
+  }
+
+  final all = <String, Peer>{};
+  for (final p in gFFI.abModel.allPeers()) {
+    if (p.id.isNotEmpty) all[p.id] = p;
+  }
+  if (peersSnapshot != null) {
+    for (final p in peersSnapshot) {
+      if (p.id.isNotEmpty) all[p.id] = p;
+    }
+  }
+  final total = all.length;
+  final online = all.values.where((p) => p.online).length;
+  lines.add('设备统计：总数 $total / 在线 $online / 离线 ${total - online}');
+  if (total > 0) {
+    final samples = all.values.take(15).map((p) {
+      final st = p.online ? '在线' : '离线';
+      final os = p.platform.trim().isEmpty ? '-' : p.platform.trim();
+      return '  - ${_maskId(p.id)} [$st | $os]';
+    });
+    lines.addAll(samples);
+  }
+  lines.add('隐私声明：已严格白名单脱敏，不含密码、Token、完整 IP、本地路径与私钥。');
+  return lines.join('\n');
+}
+
+Future<void> showChuanyueDiagReportDialog(
+  BuildContext context, {
+  String? activePeerId,
+  String? connLabel,
+  Iterable<Peer>? peersSnapshot,
+}) async {
+  final report = await buildChuanyueDiagReport(
+    activePeerId: activePeerId,
+    connLabel: connLabel,
+    peersSnapshot: peersSnapshot,
+  );
+  if (!context.mounted) return;
+  await showDialog<void>(
+    context: context,
+    builder: (ctx) => AlertDialog(
+      title: const Text('一键脱敏排障报告'),
+      content: SizedBox(
+        width: 440,
+        child: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Text(
+                '以下内容已脱敏（无密码、无 Token、无完整 IP 与本机路径），确认后可一键复制发送给管理员排查。',
+                style: TextStyle(fontSize: 12, color: Color(0xFF64748B)),
+              ),
+              const SizedBox(height: 10),
+              Container(
+                width: double.infinity,
+                padding: const EdgeInsets.all(10),
+                decoration: BoxDecoration(
+                  color: const Color(0xFFF1F5F9),
+                  borderRadius: BorderRadius.circular(8),
+                  border: Border.all(color: const Color(0xFFE2E8F0)),
+                ),
+                child: SelectableText(
+                  report,
+                  style: const TextStyle(
+                    fontFamily: 'monospace',
+                    fontSize: 11.5,
+                    color: Color(0xFF0F172A),
+                    height: 1.4,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(ctx).pop(),
+          child: const Text('关闭'),
+        ),
+        ElevatedButton.icon(
+          icon: const Icon(Icons.copy_rounded, size: 16),
+          label: const Text('一键复制报告'),
+          onPressed: () async {
+            await Clipboard.setData(ClipboardData(text: report));
+            if (ctx.mounted) Navigator.of(ctx).pop();
+            showToast('已复制脱敏排障报告');
+          },
+        ),
+      ],
+    ),
+  );
+}
+"""
+    _write_if_changed("flutter/lib/common/widgets/chuanyue_diag_report.dart", diag_report_dart)
+
+    # ---------- 3) 安卓系统「分享 → 川岳远程」零权限接收队列 chuanyue_share_receiver.dart ----------
+    share_receiver_dart = r"""import 'dart:io';
+
+import 'package:flutter/foundation.dart';
+
+class ChuanyuePendingShareTask {
+  final String peerId;
+  final List<String> filePaths;
+  final String text;
+  final bool openTextSender;
+
+  const ChuanyuePendingShareTask({
+    required this.peerId,
+    this.filePaths = const [],
+    this.text = '',
+    this.openTextSender = false,
+  });
+}
+
+class ChuanyueShareQueue {
+  static ChuanyuePendingShareTask? _pending;
+
+  static void enqueue(ChuanyuePendingShareTask task) {
+    _pending = task;
+  }
+
+  static ChuanyuePendingShareTask? peekForPeer(String peerId) {
+    if (_pending != null && _pending!.peerId == peerId) {
+      return _pending;
+    }
+    return null;
+  }
+
+  static ChuanyuePendingShareTask? takeForPeer(String peerId) {
+    final t = peekForPeer(peerId);
+    if (t != null) {
+      _pending = null;
+    }
+    return t;
+  }
+
+  static void cleanupTempFiles(List<String> paths) {
+    if (kIsWeb) return;
+    for (final p in paths) {
+      try {
+        if (!p.contains('/cy_shared/') && !p.contains('\\cy_shared\\')) {
+          continue;
+        }
+        final f = File(p);
+        if (f.existsSync()) {
+          f.deleteSync();
+        }
+      } catch (_) {}
+    }
+  }
+}
+"""
+    _write_if_changed("flutter/lib/mobile/widgets/chuanyue_share_receiver.dart", share_receiver_dart)
+
+    # ---------- 4) 修复 ab_model.dart：LegacyAb::syncFromRecent 先拉取再合并，绝不拿旧缓存覆盖云端非空备注 ----------
+    edit("flutter/lib/models/ab_model.dart", [
+        ("""class LegacyAb extends BaseAb {
+  bool get emtpy => peers.isEmpty && tags.isEmpty;
+  // licensedDevices is obtained from personal ab, shared ab restrict it in server
+  var licensedDevices = 0;""",
+         """class LegacyAb extends BaseAb {
+  bool get emtpy => peers.isEmpty && tags.isEmpty;
+  // licensedDevices is obtained from personal ab, shared ab restrict it in server
+  var licensedDevices = 0;
+  bool _cySyncingFromRecent = false;"""),
+        ("""  @override
+  Future<void> syncFromRecent(List<Peer> recents) async {
+    bool peerSyncEqual(Peer a, Peer b) {
+      return a.hash == b.hash &&
+          a.username == b.username &&
+          a.platform == b.platform &&
+          a.hostname == b.hostname &&
+          a.alias == b.alias;
+    }
+
+    bool needSync = false;
+    for (var i = 0; i < recents.length; i++) {
+      var r = recents[i];
+      var index = peers.indexWhere((e) => e.id == r.id);
+      if (index < 0) {
+        if (!isFull()) {
+          peers.add(r);
+          needSync = true;
+        }
+      } else {
+        Peer old = Peer.copy(peers[index]);
+        _merge(r, peers[index]);
+        if (!peerSyncEqual(peers[index], old)) {
+          needSync = true;
+        }
+      }
+    }
+    if (needSync) {
+      await pushAb(toastIfSucc: false, toastIfFail: false);
+      gFFI.abModel._refreshTab();
+    }
+    // Pull cannot be used for sync to avoid cyclic sync.
+  }""",
+         """  @override
+  Future<void> syncFromRecent(List<Peer> recents) async {
+    if (_cySyncingFromRecent) return;
+    _cySyncingFromRecent = true;
+    try {
+      bool peerSyncEqual(Peer a, Peer b) {
+        return a.hash == b.hash &&
+            a.username == b.username &&
+            a.platform == b.platform &&
+            a.hostname == b.hostname &&
+            a.alias == b.alias;
+      }
+
+      // chuanyue v24: snapshot non-empty local aliases, pull latest cloud ab first
+      // so stale devices never wipe out aliases edited on another client.
+      final localAliases = <String, String>{};
+      for (final p in peers) {
+        if (p.alias.trim().isNotEmpty) {
+          localAliases[p.id] = p.alias.trim();
+        }
+      }
+      final pullOk = await pullAbImpl(quiet: true);
+      if (!pullOk) {
+        return;
+      }
+
+      bool needSync = false;
+      for (var i = 0; i < recents.length; i++) {
+        var r = Peer.copy(recents[i]);
+        final savedLocalAlias = localAliases[r.id];
+        if (r.alias.trim().isEmpty &&
+            savedLocalAlias != null &&
+            savedLocalAlias.isNotEmpty) {
+          r.alias = savedLocalAlias;
+        }
+        var index = peers.indexWhere((e) => e.id == r.id);
+        if (index < 0) {
+          if (!isFull()) {
+            peers.add(r);
+            needSync = true;
+          }
+        } else {
+          Peer old = Peer.copy(peers[index]);
+          _merge(r, peers[index]);
+          if (peers[index].alias.trim().isEmpty &&
+              savedLocalAlias != null &&
+              savedLocalAlias.isNotEmpty) {
+            peers[index].alias = savedLocalAlias;
+          }
+          if (!peerSyncEqual(peers[index], old)) {
+            needSync = true;
+          }
+        }
+      }
+      if (needSync) {
+        await pushAb(toastIfSucc: false, toastIfFail: false);
+        gFFI.abModel._refreshTab();
+      }
+    } finally {
+      _cySyncingFromRecent = false;
+    }
+  }"""),
+        ("""    p.alias = p.alias.isEmpty ? r.alias : p.alias;""",
+         """    p.alias = p.alias.trim().isEmpty ? r.alias.trim() : p.alias;"""),
+    ], src)
+
+    # ---------- 5) 更新桌面端 chuanyue_desktop_workspace.dart（持久备注 + 删除设备 + 排障报告） ----------
+    edit("flutter/lib/desktop/widgets/chuanyue_desktop_workspace.dart", [
+        ("import 'package:flutter_hbb/common/widgets/chuanyue_updater.dart';",
+         "import 'package:flutter_hbb/common/widgets/chuanyue_diag_report.dart';\nimport 'package:flutter_hbb/common/widgets/chuanyue_peer_store.dart';\nimport 'package:flutter_hbb/common/widgets/chuanyue_updater.dart';"),
+        ("""  @override
+  void initState() {
+    super.initState();
+    _peersLoader.init(setState);""",
+         """  @override
+  void initState() {
+    super.initState();
+    _aliasOverrides.addAll(ChuanyuePeerStore.loadAliases());
+    _peersLoader.init(setState);"""),
+        ("""    addAll(gFFI.abModel.allPeers());
+    addAll(_peersLoader.peers);""",
+         """    final cloudPeers = gFFI.abModel.allPeers();
+    ChuanyuePeerStore.mirrorCloudAliases(cloudPeers, _aliasOverrides);
+    addAll(cloudPeers);
+    addAll(_peersLoader.peers);"""),
+        ("""  String _displayPeerName(Peer p) {
+    if (_aliasOverrides.containsKey(p.id)) {
+      final ov = (_aliasOverrides[p.id] ?? '').trim();
+      if (ov.isNotEmpty) return ov;
+      if (p.hostname.trim().isNotEmpty) return p.hostname.trim();
+      if (p.username.trim().isNotEmpty) return p.username.trim();
+      return p.id;
+    }
+    if (p.alias.trim().isNotEmpty) return p.alias.trim();
+    if (p.hostname.trim().isNotEmpty) return p.hostname.trim();
+    if (p.username.trim().isNotEmpty) return p.username.trim();
+    return p.id;
+  }""",
+         """  String _displayPeerName(Peer p) {
+    return ChuanyuePeerStore.resolveDisplayName(p, _aliasOverrides);
+  }
+
+  Future<void> _confirmAndDeletePeer(BuildContext context, Peer peer) async {
+    final name = _displayPeerName(peer);
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('删除 / 移除设备'),
+        content: SizedBox(
+          width: 360,
+          child: Text(
+            '确定移除「$name」（ID：${peer.id}）？\\n\\n将同时从本机列表与云端地址簿移除，不再自动恢复。',
+            style: const TextStyle(fontSize: 13.5, height: 1.45),
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: const Text('取消'),
+          ),
+          ElevatedButton(
+            style: ElevatedButton.styleFrom(
+              backgroundColor: const Color(0xFFDC2626),
+              foregroundColor: Colors.white,
+            ),
+            onPressed: () => Navigator.of(ctx).pop(true),
+            child: const Text('确认删除'),
+          ),
+        ],
+      ),
+    );
+    if (ok != true) return;
+    final res = await ChuanyuePeerStore.deletePeerEverywhere(peer);
+    if (mounted) {
+      setState(() {
+        _aliasOverrides.remove(peer.id);
+        if (_selectedPeerId == peer.id) {
+          _selectedPeerId = '';
+        }
+      });
+    }
+    _peersLoader.getAllPeers();
+    showToast(res.message);
+  }"""),
+        ("""    if (mounted) {
+      setState(() => _aliasOverrides[peer.id] = newName);
+    }
+    try {
+      if (gFFI.abModel.idContainByCurrent(peer.id)) {
+        await gFFI.abModel.changeAlias(id: peer.id, alias: newName);
+      } else {
+        for (final ab in gFFI.abModel.addressbooks.values) {
+          if (ab.canWrite() && ab.peers.any((e) => e.id == peer.id)) {
+            await ab.changeAlias(id: peer.id, alias: newName);
+            ab.peers.refresh();
+          }
+        }
+      }
+    } catch (_) {}
+    try {
+      await bind.mainSetPeerAlias(id: peer.id, alias: newName);
+      await bind.mainLoadRecentPeers();
+      await bind.mainLoadFavPeers();
+    } catch (_) {}
+    _peersLoader.getAllPeers();
+    showToast(newName.isEmpty ? '已恢复默认设备名' : '已将备注修改为：$newName');""",
+         """    if (mounted) {
+      setState(() => _aliasOverrides[peer.id] = newName);
+    }
+    final res = await ChuanyuePeerStore.renamePeerEverywhere(peer, newName);
+    _peersLoader.getAllPeers();
+    showToast(res.message);"""),
+        ("""          items: const [
+            PopupMenuItem(value: 'connect', child: Text('进入桌面')),
+            PopupMenuItem(value: 'rename', child: Text('修改备注名称')),
+            PopupMenuItem(value: 'copy', child: Text('复制设备 ID')),
+          ],
+        );
+        if (!mounted || action == null) return;
+        if (action == 'connect') {
+          connect(context, peer.id);
+        } else if (action == 'rename') {
+          await _showRenamePeerDialog(context, peer);
+        } else if (action == 'copy') {
+          Clipboard.setData(ClipboardData(text: peer.id));
+          showToast('已复制设备 ID：${peer.id}');
+        }""",
+         """          items: const [
+            PopupMenuItem(value: 'connect', child: Text('进入桌面')),
+            PopupMenuItem(value: 'rename', child: Text('修改备注名称')),
+            PopupMenuItem(value: 'copy', child: Text('复制设备 ID')),
+            PopupMenuDivider(),
+            PopupMenuItem(
+              value: 'delete',
+              child: Text('删除/移除设备', style: TextStyle(color: Color(0xFFDC2626))),
+            ),
+          ],
+        );
+        if (!mounted || action == null) return;
+        if (action == 'connect') {
+          connect(context, peer.id);
+        } else if (action == 'rename') {
+          await _showRenamePeerDialog(context, peer);
+        } else if (action == 'copy') {
+          Clipboard.setData(ClipboardData(text: peer.id));
+          showToast('已复制设备 ID：${peer.id}');
+        } else if (action == 'delete') {
+          await _confirmAndDeletePeer(context, peer);
+        }"""),
+        ("""                    Tooltip(
+                      message: '修改备注名称',
+                      child: InkWell(
+                        onTap: () => _showRenamePeerDialog(context, peer),
+                        borderRadius: BorderRadius.circular(6),
+                        child: const Padding(
+                          padding: EdgeInsets.all(6),
+                          child: Icon(Icons.edit_outlined,
+                              size: 18, color: Color(0xFF64748B)),
+                        ),
+                      ),
+                    ),""",
+         """                    Tooltip(
+                      message: '修改备注名称',
+                      child: InkWell(
+                        onTap: () => _showRenamePeerDialog(context, peer),
+                        borderRadius: BorderRadius.circular(6),
+                        child: const Padding(
+                          padding: EdgeInsets.all(6),
+                          child: Icon(Icons.edit_outlined,
+                              size: 18, color: Color(0xFF64748B)),
+                        ),
+                      ),
+                    ),
+                    Tooltip(
+                      message: '删除/移除此设备',
+                      child: InkWell(
+                        onTap: () => _confirmAndDeletePeer(context, peer),
+                        borderRadius: BorderRadius.circular(6),
+                        child: const Padding(
+                          padding: EdgeInsets.all(6),
+                          child: Icon(Icons.delete_outline_rounded,
+                              size: 18, color: Color(0xFF94A3B8)),
+                        ),
+                      ),
+                    ),"""),
+        ("""                SizedBox(
+                  width: double.infinity,
+                  child: InkWell(
+                    borderRadius: BorderRadius.circular(8),
+                    onTap: DesktopTabPage.onAddSetting,
+                    child: const Padding(
+                      padding:
+                          EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                      child: Row(
+                        children: [
+                          Icon(Icons.settings_outlined,
+                              size: 18, color: Color(0xFF475569)),
+                          SizedBox(width: 8),
+                          Text('设置',
+                              style: TextStyle(
+                                  fontSize: 13.5,
+                                  color: Color(0xFF334155),
+                                  fontWeight: FontWeight.w500)),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),""",
+         """                Row(
+                  children: [
+                    Expanded(
+                      child: InkWell(
+                        borderRadius: BorderRadius.circular(8),
+                        onTap: DesktopTabPage.onAddSetting,
+                        child: const Padding(
+                          padding:
+                              EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                          child: Row(
+                            children: [
+                              Icon(Icons.settings_outlined,
+                                  size: 17, color: Color(0xFF475569)),
+                              SizedBox(width: 7),
+                              Text('设置',
+                                  style: TextStyle(
+                                      fontSize: 13,
+                                      color: Color(0xFF334155),
+                                      fontWeight: FontWeight.w500)),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ),
+                    InkWell(
+                      borderRadius: BorderRadius.circular(8),
+                      onTap: () => showChuanyueDiagReportDialog(
+                        context,
+                        peersSnapshot: _collectPeers(),
+                      ),
+                      child: const Tooltip(
+                        message: '生成一键脱敏排障报告',
+                        child: Padding(
+                          padding:
+                              EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                          child: Row(
+                            children: [
+                              Icon(Icons.fact_check_outlined,
+                                  size: 16, color: Color(0xFF475569)),
+                              SizedBox(width: 4),
+                              Text('排障报告',
+                                  style: TextStyle(
+                                      fontSize: 12,
+                                      color: Color(0xFF475569))),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),"""),
+    ], src)
+
+    # ---------- 6) 更新手机端 chuanyue_mobile_home.dart（持久备注 + 删除设备 + 排障报告 + 零权限分享接收弹窗） ----------
+    edit("flutter/lib/mobile/widgets/chuanyue_mobile_home.dart", [
+        ("import 'package:flutter_hbb/common/widgets/login.dart';",
+         "import 'package:flutter_hbb/common/widgets/chuanyue_diag_report.dart';\nimport 'package:flutter_hbb/common/widgets/chuanyue_peer_store.dart';\nimport 'package:flutter_hbb/common/widgets/login.dart';\nimport 'package:flutter_hbb/mobile/widgets/chuanyue_share_receiver.dart';"),
+        ("class _ChuanyueMobileHomeTabState extends State<ChuanyueMobileHomeTab> {",
+         "class _ChuanyueMobileHomeTabState extends State<ChuanyueMobileHomeTab> with WidgetsBindingObserver {"),
+        ("""  Timer? _onlinePollTimer;
+
+  @override
+  void initState() {
+    super.initState();
+    _peersLoader.init(setState);""",
+         """  Timer? _onlinePollTimer;
+  Timer? _sharePollTimer;
+  bool _shareSheetOpen = false;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    _aliasOverrides.addAll(ChuanyuePeerStore.loadAliases());
+    _peersLoader.init(setState);
+    WidgetsBinding.instance.addPostFrameCallback((_) => _checkIncomingShare());
+    _sharePollTimer = Timer.periodic(const Duration(seconds: 2), (_) {
+      if (mounted && !_shareSheetOpen) {
+        _checkIncomingShare();
+      }
+    });"""),
+        ("""  @override
+  void dispose() {
+    _onlinePollTimer?.cancel();
+    _peersLoader.clear();
+    _idCtrl.dispose();
+    super.dispose();
+  }""",
+         """  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed && mounted) {
+      _checkIncomingShare();
+    }
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _sharePollTimer?.cancel();
+    _onlinePollTimer?.cancel();
+    _peersLoader.clear();
+    _idCtrl.dispose();
+    super.dispose();
+  }
+
+  Future<void> _checkIncomingShare() async {
+    if (!isAndroid || !mounted || _shareSheetOpen) return;
+    try {
+      final raw = await gFFI.invokeMethodWithResult<dynamic>('cy_take_shared_payload');
+      if (raw is! Map || !mounted) return;
+      final filesRaw = raw['files'];
+      final files = <String>[];
+      if (filesRaw is List) {
+        for (final item in filesRaw) {
+          final p = item.toString().trim();
+          if (p.isNotEmpty) files.add(p);
+        }
+      }
+      final text = (raw['text'] ?? '').toString();
+      if (files.isEmpty && text.trim().isEmpty) return;
+      await _showIncomingSharePicker(files: files, text: text);
+    } catch (_) {}
+  }
+
+  Future<void> _showIncomingSharePicker({
+    required List<String> files,
+    required String text,
+  }) async {
+    _shareSheetOpen = true;
+    try {
+      final peers = _collectPeers();
+      final names = files.map((p) => p.split(RegExp(r'[/\\]')).last).toList();
+      await showModalBottomSheet<void>(
+        context: context,
+        isScrollControlled: true,
+        backgroundColor: Colors.white,
+        shape: const RoundedRectangleBorder(
+          borderRadius: BorderRadius.vertical(top: Radius.circular(18)),
+        ),
+        builder: (ctx) {
+          return SafeArea(
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(16, 14, 16, 18),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Row(
+                    children: [
+                      const Icon(Icons.share_rounded, color: Color(0xFF2563EB), size: 20),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                          files.isNotEmpty
+                              ? '分享 ${files.length} 个文件到远程电脑'
+                              : '分享文字到远程电脑',
+                          style: const TextStyle(
+                            fontSize: 16,
+                            fontWeight: FontWeight.w700,
+                            color: Color(0xFF0F172A),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 8),
+                  Container(
+                    padding: const EdgeInsets.all(10),
+                    decoration: BoxDecoration(
+                      color: const Color(0xFFF1F5F9),
+                      borderRadius: BorderRadius.circular(10),
+                    ),
+                    child: Text(
+                      files.isNotEmpty
+                          ? names.take(4).join('\\n') +
+                              (names.length > 4 ? '\\n…等共 ${names.length} 个文件' : '')
+                          : text.trim(),
+                      maxLines: 4,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(fontSize: 12.5, color: Color(0xFF334155)),
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+                  const Text(
+                    '选择目标电脑（文件将存入「桌面\\川岳接收文件」）：',
+                    style: TextStyle(fontSize: 12.5, color: Color(0xFF64748B)),
+                  ),
+                  const SizedBox(height: 8),
+                  if (peers.isEmpty)
+                    const Padding(
+                      padding: EdgeInsets.symmetric(vertical: 16),
+                      child: Text(
+                        '暂无已绑定电脑，请先登录川岳账号',
+                        textAlign: TextAlign.center,
+                        style: TextStyle(color: Color(0xFF94A3B8)),
+                      ),
+                    )
+                  else
+                    ConstrainedBox(
+                      constraints: const BoxConstraints(maxHeight: 240),
+                      child: ListView.builder(
+                        shrinkWrap: true,
+                        itemCount: peers.length,
+                        itemBuilder: (_, idx) {
+                          final p = peers[idx];
+                          return ListTile(
+                            dense: true,
+                            leading: Icon(
+                              _platformIcon(p),
+                              color: p.online
+                                  ? const Color(0xFF2563EB)
+                                  : const Color(0xFF94A3B8),
+                            ),
+                            title: Text(_displayPeerName(p)),
+                            subtitle: Text('ID: ${p.id} · ${p.online ? '在线' : '离线'}'),
+                            trailing: const Icon(Icons.send_rounded,
+                                size: 18, color: Color(0xFF2563EB)),
+                            onTap: () async {
+                              Navigator.of(ctx).pop();
+                              if (files.isNotEmpty) {
+                                ChuanyueShareQueue.enqueue(
+                                  ChuanyuePendingShareTask(
+                                    peerId: p.id,
+                                    filePaths: files,
+                                  ),
+                                );
+                              } else {
+                                await Clipboard.setData(ClipboardData(text: text));
+                                ChuanyueShareQueue.enqueue(
+                                  ChuanyuePendingShareTask(
+                                    peerId: p.id,
+                                    text: text,
+                                    openTextSender: true,
+                                  ),
+                                );
+                              }
+                              if (mounted) {
+                                connect(context, p.id);
+                              }
+                            },
+                          );
+                        },
+                      ),
+                    ),
+                  if (files.isEmpty && text.trim().isNotEmpty) ...[
+                    const SizedBox(height: 6),
+                    OutlinedButton.icon(
+                      icon: const Icon(Icons.copy_rounded, size: 16),
+                      label: const Text('仅复制到本机剪贴板'),
+                      onPressed: () async {
+                        await Clipboard.setData(ClipboardData(text: text));
+                        if (ctx.mounted) Navigator.of(ctx).pop();
+                        showToast('已复制分享文字');
+                      },
+                    ),
+                  ],
+                ],
+              ),
+            ),
+          );
+        },
+      );
+    } finally {
+      _shareSheetOpen = false;
+    }
+  }"""),
+        ("""    addAll(gFFI.abModel.allPeers());
+    addAll(_peersLoader.peers);""",
+         """    final cloudPeers = gFFI.abModel.allPeers();
+    ChuanyuePeerStore.mirrorCloudAliases(cloudPeers, _aliasOverrides);
+    addAll(cloudPeers);
+    addAll(_peersLoader.peers);"""),
+        ("""  String _displayPeerName(Peer p) {
+    if (_aliasOverrides.containsKey(p.id)) {
+      final ov = (_aliasOverrides[p.id] ?? '').trim();
+      if (ov.isNotEmpty) return ov;
+      if (p.hostname.trim().isNotEmpty) return p.hostname.trim();
+      if (p.username.trim().isNotEmpty) return p.username.trim();
+      return p.id;
+    }
+    if (p.alias.trim().isNotEmpty) return p.alias.trim();
+    if (p.hostname.trim().isNotEmpty) return p.hostname.trim();
+    if (p.username.trim().isNotEmpty) return p.username.trim();
+    return p.id;
+  }""",
+         """  String _displayPeerName(Peer p) {
+    return ChuanyuePeerStore.resolveDisplayName(p, _aliasOverrides);
+  }
+
+  Future<void> _confirmAndDeletePeer(BuildContext context, Peer peer) async {
+    final name = _displayPeerName(peer);
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('删除 / 移除设备'),
+        content: Text(
+          '确定移除「$name」（ID：${peer.id}）？\\n\\n将同时从本机列表与云端地址簿移除，不再自动恢复。',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: const Text('取消'),
+          ),
+          ElevatedButton(
+            style: ElevatedButton.styleFrom(
+              backgroundColor: const Color(0xFFDC2626),
+              foregroundColor: Colors.white,
+            ),
+            onPressed: () => Navigator.of(ctx).pop(true),
+            child: const Text('确认删除'),
+          ),
+        ],
+      ),
+    );
+    if (ok != true) return;
+    final res = await ChuanyuePeerStore.deletePeerEverywhere(peer);
+    if (mounted) {
+      setState(() => _aliasOverrides.remove(peer.id));
+    }
+    _peersLoader.getAllPeers();
+    showToast(res.message);
+  }"""),
+        ("""    if (mounted) {
+      setState(() => _aliasOverrides[peer.id] = newName);
+    }
+    try {
+      if (gFFI.abModel.idContainByCurrent(peer.id)) {
+        await gFFI.abModel.changeAlias(id: peer.id, alias: newName);
+      } else {
+        for (final ab in gFFI.abModel.addressbooks.values) {
+          if (ab.canWrite() && ab.peers.any((e) => e.id == peer.id)) {
+            await ab.changeAlias(id: peer.id, alias: newName);
+            ab.peers.refresh();
+          }
+        }
+      }
+    } catch (_) {}
+    try {
+      await bind.mainSetPeerAlias(id: peer.id, alias: newName);
+      await bind.mainLoadRecentPeers();
+      await bind.mainLoadFavPeers();
+    } catch (_) {}
+    _peersLoader.getAllPeers();
+    showToast(newName.isEmpty ? '已恢复默认设备名' : '已修改备注为：$newName');""",
+         """    if (mounted) {
+      setState(() => _aliasOverrides[peer.id] = newName);
+    }
+    final res = await ChuanyuePeerStore.renamePeerEverywhere(peer, newName);
+    _peersLoader.getAllPeers();
+    showToast(res.message);"""),
+        ("""                  InkWell(
+                    onTap: _refreshAll,
+                    borderRadius: BorderRadius.circular(8),
+                    child: const Padding(
+                      padding:
+                          EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(Icons.refresh_rounded,
+                              size: 15, color: Color(0xFF2563EB)),
+                          SizedBox(width: 4),
+                          Text(
+                            '刷新状态',
+                            style: TextStyle(
+                              fontSize: 12.5,
+                              color: Color(0xFF2563EB),
+                              fontWeight: FontWeight.w500,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),""",
+         """                  InkWell(
+                    onTap: () => showChuanyueDiagReportDialog(
+                      context,
+                      peersSnapshot: peers,
+                    ),
+                    borderRadius: BorderRadius.circular(8),
+                    child: const Padding(
+                      padding:
+                          EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(Icons.fact_check_outlined,
+                              size: 15, color: Color(0xFF64748B)),
+                          SizedBox(width: 3),
+                          Text(
+                            '排障报告',
+                            style: TextStyle(
+                              fontSize: 12,
+                              color: Color(0xFF64748B),
+                              fontWeight: FontWeight.w500,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 6),
+                  InkWell(
+                    onTap: _refreshAll,
+                    borderRadius: BorderRadius.circular(8),
+                    child: const Padding(
+                      padding:
+                          EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(Icons.refresh_rounded,
+                              size: 15, color: Color(0xFF2563EB)),
+                          SizedBox(width: 4),
+                          Text(
+                            '刷新状态',
+                            style: TextStyle(
+                              fontSize: 12.5,
+                              color: Color(0xFF2563EB),
+                              fontWeight: FontWeight.w500,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),"""),
+        ("""              IconButton(
+                icon: const Icon(Icons.edit_outlined,
+                    size: 19, color: Color(0xFF64748B)),
+                tooltip: '修改备注',
+                onPressed: () => _showRenamePeerDialog(context, peer),
+              ),""",
+         """              PopupMenuButton<String>(
+                icon: const Icon(Icons.more_vert_rounded,
+                    size: 20, color: Color(0xFF64748B)),
+                tooltip: '更多操作',
+                onSelected: (v) {
+                  if (v == 'rename') {
+                    _showRenamePeerDialog(context, peer);
+                  } else if (v == 'copy') {
+                    Clipboard.setData(ClipboardData(text: peer.id));
+                    showToast('已复制设备 ID：${peer.id}');
+                  } else if (v == 'delete') {
+                    _confirmAndDeletePeer(context, peer);
+                  }
+                },
+                itemBuilder: (_) => const [
+                  PopupMenuItem(value: 'rename', child: Text('修改备注名称')),
+                  PopupMenuItem(value: 'copy', child: Text('复制设备 ID')),
+                  PopupMenuDivider(),
+                  PopupMenuItem(
+                    value: 'delete',
+                    child: Text('删除/移除设备',
+                        style: TextStyle(color: Color(0xFFDC2626))),
+                  ),
+                ],
+              ),"""),
+    ], src)
+
+    # ---------- 7) 扩展 chuanyue_remote_preferences.dart（竖屏分屏比例 + 30 条草稿历史） ----------
+    edit("flutter/lib/mobile/widgets/chuanyue_remote_preferences.dart", [
+        ("  static const String keyQuickCommands = 'cy_quick_commands_v1';",
+         "  static const String keyQuickCommands = 'cy_quick_commands_v1';\n  static const String keyPortraitSplitRatio = 'cy_portrait_split_ratio';\n  static const String keyDraftHistory = 'cy_draft_history_json';"),
+        ("""  static List<String> resetQuickCommands() {
+    final defaults = List<String>.from(defaultQuickCommands);
+    setQuickCommands(defaults);
+    return defaults;
+  }
+}""",
+         """  static List<String> resetQuickCommands() {
+    final defaults = List<String>.from(defaultQuickCommands);
+    setQuickCommands(defaults);
+    return defaults;
+  }
+
+  /// 竖屏上下分屏比例（上半区桌面画面占比）：默认 0.54，限制在 [0.38, 0.72]
+  static double getPortraitSplitRatio(String peerId) {
+    final raw = _getPeer(peerId, keyPortraitSplitRatio);
+    final parsed = double.tryParse(raw);
+    if (parsed == null) return 0.54;
+    return parsed.clamp(0.38, 0.72).toDouble();
+  }
+
+  static void setPortraitSplitRatio(String peerId, double ratio) {
+    final v = ratio.clamp(0.38, 0.72).toDouble();
+    _setPeer(peerId, keyPortraitSplitRatio, v.toStringAsFixed(3));
+  }
+
+  /// 本地草稿箱发送历史（最多 30 条，最新在前）
+  static List<String> getDraftHistory() {
+    try {
+      final raw = bind.mainGetLocalOption(key: keyDraftHistory);
+      if (raw.trim().isEmpty) return [];
+      final decoded = jsonDecode(raw);
+      if (decoded is List) {
+        return decoded
+            .map((e) => e.toString())
+            .where((e) => e.trim().isNotEmpty)
+            .take(30)
+            .toList();
+      }
+    } catch (_) {}
+    return [];
+  }
+
+  static List<String> addDraftHistory(String text) {
+    final trimmed = text.trim();
+    if (trimmed.isEmpty) return getDraftHistory();
+    final items = getDraftHistory()..removeWhere((e) => e.trim() == trimmed);
+    items.insert(0, text);
+    final kept = items.take(30).toList();
+    try {
+      bind.mainSetLocalOption(key: keyDraftHistory, value: jsonEncode(kept));
+    } catch (_) {}
+    return kept;
+  }
+
+  static List<String> removeDraftHistory(String text) {
+    final items = getDraftHistory()..remove(text);
+    try {
+      bind.mainSetLocalOption(key: keyDraftHistory, value: jsonEncode(items));
+    } catch (_) {}
+    return items;
+  }
+
+  static void clearDraftHistory() {
+    try {
+      bind.mainSetLocalOption(key: keyDraftHistory, value: '[]');
+    } catch (_) {}
+  }
+}"""),
+    ], src)
+
+    # ---------- 8) 触控板支持 expandHeight 填充竖屏下半区 ----------
+    edit("flutter/lib/mobile/widgets/chuanyue_touchpad.dart", [
+        ("""  final bool floating;
+
+  const ChuanyueVirtualTouchpad({
+    Key? key,
+    required this.ffi,
+    required this.speed,
+    required this.onSpeedChanged,
+    required this.onCollapse,
+    this.floating = false,
+  }) : super(key: key);""",
+         """  final bool floating;
+  final bool expandHeight;
+
+  const ChuanyueVirtualTouchpad({
+    Key? key,
+    required this.ffi,
+    required this.speed,
+    required this.onSpeedChanged,
+    required this.onCollapse,
+    this.floating = false,
+    this.expandHeight = false,
+  }) : super(key: key);"""),
+        ("""    final padHeight = widget.floating
+        ? math.min(184.0, math.max(146.0, sz.height * 0.46))
+        : math.min(228.0, math.max(168.0, sz.height * 0.27));""",
+         """    final double? padHeight = widget.expandHeight
+        ? null
+        : (widget.floating
+            ? math.min(184.0, math.max(146.0, sz.height * 0.46))
+            : math.min(228.0, math.max(168.0, sz.height * 0.27)));"""),
+    ], src)
+
+    # ---------- 9) 升级可编辑文字草稿箱 chuanyue_text_sender.dart ----------
+    text_sender_v24 = r"""import 'package:flutter/material.dart';
+import 'package:flutter_hbb/common.dart';
+import 'package:flutter_hbb/models/model.dart';
+import 'package:flutter_hbb/models/platform_model.dart';
+
+import 'chuanyue_remote_preferences.dart';
+
+const Map<String, String> _kCyTypoHints = {
+  '川月': '川岳',
+  '穿岳': '川岳',
+  '集空间': '极空间',
+  '鸡空间': '极空间',
+  '铝河金': '铝合金',
+  '不锈钢丝': '不锈钢',
+  '反种力': '反重力',
+  '发板': '发版',
+  '拍森': 'Python',
+  '派森': 'Python',
+  '打动': '打洞',
+};
+
+void showChuanyueTextSenderSheet({
+  required BuildContext context,
+  required FFI ffi,
+  required SessionID sessionId,
+  required void Function(String keyName) onInputKey,
+  required void Function(String keyName, {bool ctrl, bool alt, bool command})
+      onSendCombo,
+  String initialText = '',
+}) {
+  showModalBottomSheet<void>(
+    context: context,
+    isScrollControlled: true,
+    backgroundColor: Colors.transparent,
+    builder: (ctx) => _ChuanyueTextSenderSheet(
+      ffi: ffi,
+      sessionId: sessionId,
+      onInputKey: onInputKey,
+      onSendCombo: onSendCombo,
+      initialText: initialText,
+    ),
+  );
+}
+
+class _ChuanyueTextSenderSheet extends StatefulWidget {
+  final FFI ffi;
+  final SessionID sessionId;
+  final void Function(String keyName) onInputKey;
+  final void Function(String keyName, {bool ctrl, bool alt, bool command})
+      onSendCombo;
+  final String initialText;
+
+  const _ChuanyueTextSenderSheet({
+    Key? key,
+    required this.ffi,
+    required this.sessionId,
+    required this.onInputKey,
+    required this.onSendCombo,
+    this.initialText = '',
+  }) : super(key: key);
+
+  @override
+  State<_ChuanyueTextSenderSheet> createState() =>
+      _ChuanyueTextSenderSheetState();
+}
+
+class _ChuanyueTextSenderSheetState extends State<_ChuanyueTextSenderSheet> {
+  final TextEditingController _controller = TextEditingController();
+  final FocusNode _focusNode = FocusNode();
+  List<String> _commands = [];
+  List<String> _history = [];
+  bool _showHistory = false;
+  bool _sending = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _commands = ChuanyueRemotePreferences.getQuickCommands();
+    _history = ChuanyueRemotePreferences.getDraftHistory();
+    if (widget.initialText.isNotEmpty) {
+      _controller.text = widget.initialText;
+      _controller.selection = TextSelection.fromPosition(
+        TextPosition(offset: _controller.text.length),
+      );
+    }
+    _controller.addListener(() {
+      if (mounted) setState(() {});
+    });
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    _focusNode.dispose();
+    super.dispose();
+  }
+
+  List<MapEntry<String, String>> _activeTypoHints() {
+    final text = _controller.text;
+    if (text.isEmpty) return const [];
+    final hits = <MapEntry<String, String>>[];
+    _kCyTypoHints.forEach((wrong, right) {
+      if (text.contains(wrong) && wrong != right) {
+        hits.add(MapEntry(wrong, right));
+      }
+    });
+    return hits.take(4).toList();
+  }
+
+  Future<void> _sendText({required bool pressEnter}) async {
+    final text = _controller.text;
+    if (text.trim().isEmpty && !pressEnter) {
+      showToast('请先输入文字或点选快捷指令');
+      return;
+    }
+    if (!widget.ffi.ffiModel.keyboard || widget.ffi.ffiModel.viewOnly) {
+      showToast('当前会话无键盘输入权限');
+      return;
+    }
+    if (_sending) return;
+    setState(() => _sending = true);
+    try {
+      if (text.isNotEmpty) {
+        final lines =
+            text.replaceAll('\r\n', '\n').replaceAll('\r', '\n').split('\n');
+        for (int i = 0; i < lines.length; i++) {
+          if (lines[i].isNotEmpty) {
+            await bind.sessionInputString(
+              sessionId: widget.sessionId,
+              value: lines[i],
+            );
+          }
+          if (i < lines.length - 1) {
+            await bind.sessionInputKey(
+              sessionId: widget.sessionId,
+              name: 'VK_RETURN',
+              down: false,
+              press: true,
+              alt: false,
+              ctrl: false,
+              shift: true,
+              command: false,
+            );
+            await Future.delayed(const Duration(milliseconds: 25));
+          }
+        }
+        _history = ChuanyueRemotePreferences.addDraftHistory(text);
+      }
+      if (pressEnter) {
+        await Future.delayed(const Duration(milliseconds: 90));
+        widget.onInputKey('VK_RETURN');
+      }
+      _controller.clear();
+      showToast(pressEnter ? '已发送并回车' : '已仅发送文字（未回车）');
+    } catch (e) {
+      showToast('发送失败：$e');
+    } finally {
+      if (mounted) {
+        setState(() => _sending = false);
+      }
+    }
+  }
+
+  Future<void> _openManageCommands() async {
+    final addCtrl = TextEditingController();
+    await showDialog<void>(
+      context: context,
+      builder: (dCtx) {
+        return StatefulBuilder(
+          builder: (dCtx, setDialogState) {
+            return AlertDialog(
+              backgroundColor: const Color(0xFF1E2430),
+              title: const Text(
+                '管理快捷指令',
+                style: TextStyle(color: Colors.white, fontSize: 16),
+              ),
+              content: SizedBox(
+                width: double.maxFinite,
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Row(
+                      children: [
+                        Expanded(
+                          child: TextField(
+                            controller: addCtrl,
+                            style: const TextStyle(
+                                color: Colors.white, fontSize: 13.5),
+                            decoration: InputDecoration(
+                              hintText: '输入新指令（如：再检查一遍）',
+                              hintStyle: const TextStyle(
+                                  color: Color(0xFF64748B), fontSize: 12.5),
+                              filled: true,
+                              fillColor: const Color(0xFF121620),
+                              isDense: true,
+                              contentPadding: const EdgeInsets.symmetric(
+                                  horizontal: 10, vertical: 10),
+                              border: OutlineInputBorder(
+                                borderRadius: BorderRadius.circular(8),
+                                borderSide: BorderSide.none,
+                              ),
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        ElevatedButton(
+                          style: ElevatedButton.styleFrom(
+                            backgroundColor: const Color(0xFF2563EB),
+                            foregroundColor: Colors.white,
+                            padding: const EdgeInsets.symmetric(
+                                horizontal: 12, vertical: 10),
+                          ),
+                          onPressed: () {
+                            final v = addCtrl.text.trim();
+                            if (v.isEmpty) return;
+                            if (!_commands.contains(v)) {
+                              _commands.add(v);
+                              ChuanyueRemotePreferences.setQuickCommands(
+                                  _commands);
+                              setDialogState(() {});
+                              setState(() {});
+                            }
+                            addCtrl.clear();
+                          },
+                          child: const Text('添加'),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 10),
+                    ConstrainedBox(
+                      constraints: const BoxConstraints(maxHeight: 220),
+                      child: ListView.builder(
+                        shrinkWrap: true,
+                        itemCount: _commands.length,
+                        itemBuilder: (_, idx) {
+                          final item = _commands[idx];
+                          return ListTile(
+                            dense: true,
+                            contentPadding: EdgeInsets.zero,
+                            title: Text(
+                              item,
+                              style: const TextStyle(
+                                  color: Color(0xFFE2E8F0), fontSize: 13),
+                            ),
+                            trailing: IconButton(
+                              icon: const Icon(Icons.delete_outline,
+                                  color: Color(0xFFF87171), size: 18),
+                              onPressed: () {
+                                _commands.removeAt(idx);
+                                ChuanyueRemotePreferences.setQuickCommands(
+                                    _commands);
+                                setDialogState(() {});
+                                setState(() {});
+                              },
+                            ),
+                          );
+                        },
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              actions: [
+                TextButton(
+                  onPressed: () {
+                    final defaults =
+                        ChuanyueRemotePreferences.resetQuickCommands();
+                    setDialogState(() => _commands = defaults);
+                    setState(() => _commands = defaults);
+                  },
+                  child: const Text('恢复默认'),
+                ),
+                ElevatedButton(
+                  onPressed: () => Navigator.of(dCtx).pop(),
+                  child: const Text('完成'),
+                ),
+              ],
+            );
+          },
+        );
+      },
+    );
+    addCtrl.dispose();
+  }
+
+  void _fillText(String val) {
+    _controller.text = val;
+    _controller.selection = TextSelection.fromPosition(
+      TextPosition(offset: _controller.text.length),
+    );
+    _focusNode.requestFocus();
+  }
+
+  Widget _miniChip(String label, VoidCallback onTap) {
+    return ActionChip(
+      backgroundColor: const Color(0xFF252C3B),
+      side: const BorderSide(color: Color(0xFF394256), width: 0.7),
+      visualDensity: VisualDensity.compact,
+      label: Text(
+        label,
+        style: const TextStyle(color: Color(0xFFE2E8F0), fontSize: 11.5),
+      ),
+      onPressed: onTap,
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final bottomInset = MediaQuery.of(context).viewInsets.bottom;
+    final typoHints = _activeTypoHints();
+    return Padding(
+      padding: EdgeInsets.only(bottom: bottomInset),
+      child: SafeArea(
+        top: false,
+        child: Container(
+          decoration: const BoxDecoration(
+            color: Color(0xFF171B24),
+            borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
+            border: Border(
+              top: BorderSide(color: Color(0x28FFFFFF), width: 0.8),
+            ),
+          ),
+          padding: const EdgeInsets.fromLTRB(16, 10, 16, 14),
+          child: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Center(
+                  child: Container(
+                    width: 38,
+                    height: 4,
+                    margin: const EdgeInsets.only(bottom: 10),
+                    decoration: BoxDecoration(
+                      color: const Color(0xFF475569),
+                      borderRadius: BorderRadius.circular(2),
+                    ),
+                  ),
+                ),
+                Row(
+                  children: [
+                    const Icon(Icons.auto_awesome_rounded,
+                        size: 18, color: Color(0xFF60A5FA)),
+                    const SizedBox(width: 6),
+                    const Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            '文字草稿箱与语音输入',
+                            style: TextStyle(
+                              color: Colors.white,
+                              fontSize: 15,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                          Text(
+                            '点输入法话筒即可语音转文字（零额外录音权限）',
+                            style: TextStyle(
+                              color: Color(0xFF94A3B8),
+                              fontSize: 11,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                    TextButton.icon(
+                      onPressed: () =>
+                          setState(() => _showHistory = !_showHistory),
+                      icon: Icon(
+                        _showHistory
+                            ? Icons.history_toggle_off_rounded
+                            : Icons.history_rounded,
+                        size: 16,
+                      ),
+                      label: Text('历史(${_history.length})',
+                          style: const TextStyle(fontSize: 12)),
+                      style: TextButton.styleFrom(
+                        foregroundColor: _showHistory
+                            ? const Color(0xFF60A5FA)
+                            : const Color(0xFFCBD5E1),
+                        padding: const EdgeInsets.symmetric(horizontal: 6),
+                      ),
+                    ),
+                    TextButton.icon(
+                      onPressed: _openManageCommands,
+                      icon: const Icon(Icons.edit_note_rounded, size: 17),
+                      label: const Text('指令', style: TextStyle(fontSize: 12)),
+                      style: TextButton.styleFrom(
+                        foregroundColor: const Color(0xFF93C5FD),
+                        padding: const EdgeInsets.symmetric(horizontal: 6),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 8),
+                Wrap(
+                  spacing: 6,
+                  runSpacing: 4,
+                  children: _commands.map((cmd) {
+                    return GestureDetector(
+                      onLongPress: () {
+                        setState(() {
+                          _commands.remove(cmd);
+                          ChuanyueRemotePreferences.setQuickCommands(_commands);
+                        });
+                        showToast('已删除指令：$cmd');
+                      },
+                      child: ActionChip(
+                        backgroundColor: const Color(0xFF232B3B),
+                        side: const BorderSide(
+                            color: Color(0xFF334155), width: 0.8),
+                        visualDensity: VisualDensity.compact,
+                        label: Text(
+                          cmd,
+                          style: const TextStyle(
+                            color: Color(0xFFE2E8F0),
+                            fontSize: 12,
+                          ),
+                        ),
+                        onPressed: () => _fillText(cmd),
+                      ),
+                    );
+                  }).toList(),
+                ),
+                if (_showHistory) ...[
+                  const SizedBox(height: 8),
+                  Container(
+                    constraints: const BoxConstraints(maxHeight: 150),
+                    padding: const EdgeInsets.all(8),
+                    decoration: BoxDecoration(
+                      color: const Color(0xFF10141E),
+                      borderRadius: BorderRadius.circular(10),
+                      border: Border.all(color: const Color(0xFF2A3447)),
+                    ),
+                    child: _history.isEmpty
+                        ? const Padding(
+                            padding: EdgeInsets.symmetric(vertical: 12),
+                            child: Text(
+                              '暂无草稿发送记录（自动保留最近 30 条）',
+                              textAlign: TextAlign.center,
+                              style: TextStyle(
+                                  color: Color(0xFF64748B), fontSize: 12),
+                            ),
+                          )
+                        : Column(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Row(
+                                children: [
+                                  const Text('最近发送草稿（点按回填编辑）',
+                                      style: TextStyle(
+                                          color: Color(0xFF94A3B8),
+                                          fontSize: 11)),
+                                  const Spacer(),
+                                  InkWell(
+                                    onTap: () {
+                                      ChuanyueRemotePreferences
+                                          .clearDraftHistory();
+                                      setState(() => _history = []);
+                                    },
+                                    child: const Text('清空',
+                                        style: TextStyle(
+                                            color: Color(0xFFF87171),
+                                            fontSize: 11.5)),
+                                  ),
+                                ],
+                              ),
+                              const SizedBox(height: 4),
+                              Flexible(
+                                child: ListView.builder(
+                                  shrinkWrap: true,
+                                  itemCount: _history.length,
+                                  itemBuilder: (_, i) {
+                                    final item = _history[i];
+                                    return InkWell(
+                                      onTap: () {
+                                        _fillText(item);
+                                        setState(() => _showHistory = false);
+                                      },
+                                      child: Padding(
+                                        padding: const EdgeInsets.symmetric(
+                                            vertical: 5),
+                                        child: Row(
+                                          children: [
+                                            Expanded(
+                                              child: Text(
+                                                item.replaceAll('\n', ' ↵ '),
+                                                maxLines: 1,
+                                                overflow: TextOverflow.ellipsis,
+                                                style: const TextStyle(
+                                                  color: Color(0xFFE2E8F0),
+                                                  fontSize: 12,
+                                                ),
+                                              ),
+                                            ),
+                                            InkWell(
+                                              onTap: () {
+                                                setState(() {
+                                                  _history =
+                                                      ChuanyueRemotePreferences
+                                                          .removeDraftHistory(
+                                                              item);
+                                                });
+                                              },
+                                              child: const Padding(
+                                                padding: EdgeInsets.only(
+                                                    left: 8, right: 2),
+                                                child: Icon(
+                                                  Icons.close_rounded,
+                                                  size: 14,
+                                                  color: Color(0xFF64748B),
+                                                ),
+                                              ),
+                                            ),
+                                          ],
+                                        ),
+                                      ),
+                                    );
+                                  },
+                                ),
+                              ),
+                            ],
+                          ),
+                  ),
+                ],
+                const SizedBox(height: 10),
+                TextField(
+                  controller: _controller,
+                  focusNode: _focusNode,
+                  autofocus: true,
+                  minLines: 2,
+                  maxLines: 4,
+                  textInputAction: TextInputAction.newline,
+                  style: const TextStyle(color: Colors.white, fontSize: 14),
+                  decoration: InputDecoration(
+                    hintText: '在此编辑要发送的文字或指令，确认无误再发送…',
+                    hintStyle: const TextStyle(
+                        color: Color(0xFF64748B), fontSize: 12.5),
+                    filled: true,
+                    fillColor: const Color(0xFF0F131B),
+                    contentPadding: const EdgeInsets.all(12),
+                    border: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(12),
+                      borderSide: const BorderSide(
+                          color: Color(0xFF334155), width: 0.8),
+                    ),
+                    enabledBorder: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(12),
+                      borderSide: const BorderSide(
+                          color: Color(0xFF334155), width: 0.8),
+                    ),
+                    focusedBorder: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(12),
+                      borderSide: const BorderSide(
+                          color: Color(0xFF3B82F6), width: 1.2),
+                    ),
+                  ),
+                ),
+                if (typoHints.isNotEmpty) ...[
+                  const SizedBox(height: 6),
+                  Wrap(
+                    spacing: 6,
+                    runSpacing: 4,
+                    crossAxisAlignment: WrapCrossAlignment.center,
+                    children: [
+                      const Text(
+                        '纠错建议：',
+                        style:
+                            TextStyle(color: Color(0xFFFBBF24), fontSize: 11),
+                      ),
+                      for (final h in typoHints)
+                        ActionChip(
+                          backgroundColor: const Color(0xFF2B2413),
+                          side: const BorderSide(
+                              color: Color(0xFF78350F), width: 0.8),
+                          visualDensity: VisualDensity.compact,
+                          label: Text(
+                            '${h.key} → ${h.value}',
+                            style: const TextStyle(
+                                color: Color(0xFFFDE68A), fontSize: 11.5),
+                          ),
+                          onPressed: () {
+                            final next =
+                                _controller.text.replaceAll(h.key, h.value);
+                            _fillText(next);
+                          },
+                        ),
+                    ],
+                  ),
+                ],
+                const SizedBox(height: 10),
+                Row(
+                  children: [
+                    Expanded(
+                      flex: 3,
+                      child: ElevatedButton.icon(
+                        onPressed: _sending
+                            ? null
+                            : () => _sendText(pressEnter: false),
+                        icon: const Icon(Icons.send_outlined, size: 15),
+                        label: const Text('仅发文字',
+                            style: TextStyle(fontSize: 13)),
+                        style: ElevatedButton.styleFrom(
+                          backgroundColor: const Color(0xFF2563EB),
+                          foregroundColor: Colors.white,
+                          padding: const EdgeInsets.symmetric(vertical: 11),
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(10),
+                          ),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      flex: 2,
+                      child: OutlinedButton(
+                        onPressed: _sending
+                            ? null
+                            : () => widget.onInputKey('VK_RETURN'),
+                        style: OutlinedButton.styleFrom(
+                          foregroundColor: const Color(0xFFE2E8F0),
+                          side: const BorderSide(color: Color(0xFF475569)),
+                          padding: const EdgeInsets.symmetric(vertical: 11),
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(10),
+                          ),
+                        ),
+                        child: const Text('仅发回车',
+                            style: TextStyle(fontSize: 13)),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      flex: 3,
+                      child: OutlinedButton.icon(
+                        onPressed: _sending
+                            ? null
+                            : () => _sendText(pressEnter: true),
+                        icon: const Icon(Icons.keyboard_return_rounded,
+                            size: 15),
+                        label: const Text('发送并回车',
+                            style: TextStyle(fontSize: 12.5)),
+                        style: OutlinedButton.styleFrom(
+                          foregroundColor: const Color(0xFF93C5FD),
+                          side: const BorderSide(color: Color(0xFF3B82F6)),
+                          padding: const EdgeInsets.symmetric(vertical: 11),
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(10),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 8),
+                Wrap(
+                  spacing: 6,
+                  runSpacing: 4,
+                  children: [
+                    _miniChip('Ctrl+V 粘贴',
+                        () => widget.onSendCombo('VK_V', ctrl: true)),
+                    _miniChip('Ctrl+C 中断',
+                        () => widget.onSendCombo('VK_C', ctrl: true)),
+                    _miniChip('全选 Ctrl+A',
+                        () => widget.onSendCombo('VK_A', ctrl: true)),
+                    _miniChip('Esc', () => widget.onInputKey('VK_ESCAPE')),
+                  ],
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+"""
+    _write_if_changed("flutter/lib/mobile/widgets/chuanyue_text_sender.dart", text_sender_v24)
+
+    # ---------- 10) 手机端操作抽屉新增「一键脱敏排障报告」 ----------
+    edit("flutter/lib/mobile/widgets/chuanyue_mobile_remote_ui.dart", [
+        ("import 'chuanyue_remote_preferences.dart';",
+         "import 'package:flutter_hbb/common/widgets/chuanyue_diag_report.dart';\nimport 'chuanyue_remote_preferences.dart';"),
+        ("""                      listTile(
+                        icon: Icons.apps_rounded,
+                        title: '文件传输 / 音频 / 更多功能',
+                        onTap: onOpenMoreActions,
+                      ),""",
+         """                      listTile(
+                        icon: Icons.apps_rounded,
+                        title: '文件传输 / 音频 / 更多功能',
+                        onTap: onOpenMoreActions,
+                      ),
+                      const Divider(height: 1, color: Color(0xFF333946)),
+                      listTile(
+                        icon: Icons.fact_check_outlined,
+                        iconColor: const Color(0xFF93C5FD),
+                        title: '一键脱敏排障报告',
+                        onTap: () {
+                          String connDesc = '';
+                          final tag = ConnectionTypeState.tag(peerId);
+                          if (Get.isRegistered<ConnectionType>(tag: tag)) {
+                            final ct = ConnectionTypeState.find(peerId);
+                            connDesc = '${ct.direct.value} / ${ct.stream_type.value}';
+                          }
+                          showChuanyueDiagReportDialog(
+                            context,
+                            activePeerId: peerId,
+                            connLabel: connDesc,
+                          );
+                        },
+                      ),"""),
+    ], src)
+
+    # ---------- 11) 手机远控页：竖屏可拖拽上下分屏 + 键盘防遮挡 + 切后台防卡键 + 分享直传 ----------
+    edit("flutter/lib/mobile/pages/remote_page.dart", [
+        ("import '../widgets/chuanyue_touchpad.dart';",
+         "import 'dart:io';\nimport '../widgets/chuanyue_share_receiver.dart';\nimport '../widgets/chuanyue_touchpad.dart';"),
+        ("  bool? _cyForceLandscape;",
+         """  bool? _cyForceLandscape;
+  double _cyPortraitSplitRatio = 0.54;
+  double _cyLastCanvasHeight = 0;
+  Timer? _cyResizeFitTimer;
+  int _cyShareJobSeq = 920000;
+  final Map<int, String> _cyShareJobPaths = {};
+  final Map<int, String> _cyShareJobNames = {};
+  final Set<int> _cyShareFallbackRetried = {};
+  bool _cyShareConsumed = false;"""),
+        ("""    if (gFFI.ffiModel.pi.isSet.value) {
+      _initWaylandKeyboardGateIfNeeded();
+    }""",
+         """    gFFI.onDropFileEvent = _cyHandleShareFileEvent;
+    if (gFFI.ffiModel.pi.isSet.value) {
+      _initWaylandKeyboardGateIfNeeded();
+      WidgetsBinding.instance.addPostFrameCallback((_) => _cyFlushPendingShare());
+    }"""),
+        ("""    _timer?.cancel();
+    _iosKeyboardWorkaroundTimer?.cancel();""",
+         """    _cyReleaseStuckInputs();
+    _cyResizeFitTimer?.cancel();
+    gFFI.onDropFileEvent = null;
+    _timer?.cancel();
+    _iosKeyboardWorkaroundTimer?.cancel();"""),
+        ("""  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      trySyncClipboard();
+    }
+  }""",
+         """  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      trySyncClipboard();
+    } else {
+      _cyReleaseStuckInputs();
+    }
+  }"""),
+        ("""      if (mounted) {
+        if (!_cyInitialFitDone) {
+          _cyInitialFitDone = true;
+          WidgetsBinding.instance.addPostFrameCallback((_) => _cyApplyAdaptiveFit());
+        }""",
+         """      if (mounted) {
+        if (!_cyInitialFitDone) {
+          _cyInitialFitDone = true;
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            _cyApplyAdaptiveFit();
+            _cyFlushPendingShare();
+          });
+        }"""),
+        ("""                              return Container(
+                                color: MyTheme.canvasColor,
+                                child: Stack(
+                                  children: [
+                                    Positioned.fill(child: canvasChild),
+                                    if (showControls &&
+                                        orientation == Orientation.portrait &&
+                                        _cyTouchpadVisible &&
+                                        !gFFI.ffiModel.isPeerAndroid)
+                                      Positioned(
+                                        left: 0,
+                                        right: 0,
+                                        bottom: 58 +
+                                            MediaQuery.of(context)
+                                                .padding
+                                                .bottom,
+                                        child: ChuanyueVirtualTouchpad(
+                                          ffi: gFFI,
+                                          speed: _cyTouchpadSpeed,
+                                          onSpeedChanged:
+                                              _cySetTouchpadSpeed,
+                                          onCollapse: () =>
+                                              _cySetTouchpadVisible(false),
+                                        ),
+                                      ),
+                                    if (showControls &&
+                                        orientation == Orientation.portrait)
+                                      Positioned(
+                                        left: 0,
+                                        right: 0,
+                                        bottom: 0,
+                                        child: ChuanyuePortraitBottomBar(
+                                          ffi: gFFI,
+                                          touchpadVisible: _cyTouchpadVisible,
+                                          onOpenTextSender:
+                                              _openChuanyueTextSender,
+                                          onToggleTouchpad: () =>
+                                              _cySetTouchpadVisible(
+                                                  !_cyTouchpadVisible),
+                                          onShowDesktop: () => _cySendCombo(
+                                              'VK_D',
+                                              command: true),
+                                          onOpenKeyboard: openKeyboard,
+                                          onOpenDrawer: _openChuanyueSheet,
+                                        ),
+                                      ),""",
+         """                              final p2pBadge = Obx(() {
+                                final tag = ConnectionTypeState.tag(widget.id);
+                                if (!Get.isRegistered<ConnectionType>(tag: tag)) {
+                                  return const SizedBox.shrink();
+                                }
+                                final ct = ConnectionTypeState.find(widget.id);
+                                if (ct.direct.value == kInvalidValueStr) {
+                                  return const SizedBox.shrink();
+                                }
+                                final isDirect = ct.direct.value == ConnectionType.strDirect;
+                                final st = ct.stream_type.value;
+                                final badgeText = isDirect
+                                    ? (st.startsWith('WebRTC')
+                                        ? 'P2P·ICE'
+                                        : (st == 'UDP' || st == 'IPv6'
+                                            ? 'P2P·$st'
+                                            : '直连·${st.isEmpty ? 'TCP' : st}'))
+                                    : (_cyRetryingDirect ? '中继·重连中' : '中继·重试直连');
+                                return Material(
+                                  color: Colors.transparent,
+                                  child: InkWell(
+                                    onTap: (isDirect || _cyRetryingDirect)
+                                        ? null
+                                        : () async {
+                                            setState(() {
+                                              _cyRetryingDirect = true;
+                                            });
+                                            try {
+                                              final status = await bind
+                                                  .sessionPrepareRetryDirect(
+                                                      sessionId: sessionId);
+                                              if (status == 'proxy') {
+                                                showToast('当前代理设置限制直连，请检查代理配置');
+                                                return;
+                                              }
+                                              if (status == 'ws') {
+                                                showToast('当前使用 WebSocket 传输，直连受限');
+                                                return;
+                                              }
+                                              if (status == 'connecting') {
+                                                showToast('正在重连中，请稍候...');
+                                                return;
+                                              }
+                                              if (status == 'not_found') {
+                                                showToast('当前会话已关闭，请重新连接');
+                                                return;
+                                              }
+                                              if (status == 'ok_cleared') {
+                                                showToast('已解除强制中继锁定，正在重试直连...');
+                                              }
+                                              gFFI.ffiModel.waitForFirstImage.value = true;
+                                              gFFI.ffiModel.reconnect(
+                                                  gFFI.dialogManager, sessionId, false);
+                                            } catch (e) {
+                                              showToast('重试直连失败：$e');
+                                            } finally {
+                                              Future.delayed(const Duration(milliseconds: 800), () {
+                                                if (mounted) {
+                                                  setState(() {
+                                                    _cyRetryingDirect = false;
+                                                  });
+                                                }
+                                              });
+                                            }
+                                          },
+                                    borderRadius: BorderRadius.circular(999),
+                                    child: Container(
+                                      padding: const EdgeInsets.symmetric(
+                                          horizontal: 9, vertical: 4),
+                                      decoration: BoxDecoration(
+                                        color: const Color(0xCC0F172A),
+                                        borderRadius: BorderRadius.circular(999),
+                                        border: Border.all(
+                                          color: isDirect
+                                              ? const Color(0x8810B981)
+                                              : const Color(0x88EF4444),
+                                        ),
+                                      ),
+                                      child: Row(
+                                        mainAxisSize: MainAxisSize.min,
+                                        children: [
+                                          Container(
+                                            width: 7,
+                                            height: 7,
+                                            decoration: BoxDecoration(
+                                              color: isDirect
+                                                  ? const Color(0xFF10B981)
+                                                  : const Color(0xFFEF4444),
+                                              shape: BoxShape.circle,
+                                            ),
+                                          ),
+                                          const SizedBox(width: 5),
+                                          Text(
+                                            badgeText,
+                                            style: const TextStyle(
+                                              color: Colors.white,
+                                              fontSize: 11,
+                                              fontWeight: FontWeight.w500,
+                                            ),
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                  ),
+                                );
+                              });
+
+                              final readyForSplit = !_showGestureHelp &&
+                                  gFFI.ffiModel.pi.isSet.isTrue &&
+                                  gFFI.ffiModel.waitForFirstImage.isFalse;
+                              if (orientation == Orientation.portrait && readyForSplit) {
+                                final mq = MediaQuery.of(context);
+                                final topPad = mq.padding.top;
+                                final botPad = mq.padding.bottom;
+                                final showPad = !keyboardActive &&
+                                    _cyTouchpadVisible &&
+                                    !gFFI.ffiModel.isPeerAndroid;
+                                return Container(
+                                  color: MyTheme.canvasColor,
+                                  child: LayoutBuilder(
+                                    builder: (ctx2, cons) {
+                                      final totalH = cons.maxHeight;
+                                      final barH = 58.0 + botPad;
+                                      final handleH = 18.0;
+                                      final usableH = math.max(
+                                          120.0, totalH - topPad - barH - handleH);
+                                      final padH = math.max(
+                                          130.0,
+                                          usableH * (1.0 - _cyPortraitSplitRatio));
+                                      Widget buildUpperCanvas() {
+                                        return LayoutBuilder(
+                                          builder: (ctx3, upCons) {
+                                            final curH = upCons.maxHeight;
+                                            if ((curH - _cyLastCanvasHeight).abs() > 24.0) {
+                                              _cyLastCanvasHeight = curH;
+                                              _cyResizeFitTimer?.cancel();
+                                              _cyResizeFitTimer = Timer(
+                                                const Duration(milliseconds: 180),
+                                                () {
+                                                  if (mounted) _cyApplyAdaptiveFit();
+                                                },
+                                              );
+                                            }
+                                            return MediaQuery(
+                                              data: mq.copyWith(
+                                                size: Size(upCons.maxWidth, upCons.maxHeight),
+                                                padding: EdgeInsets.zero,
+                                                viewInsets: EdgeInsets.zero,
+                                              ),
+                                              child: Stack(
+                                                children: [
+                                                  Positioned.fill(child: canvasChild),
+                                                  Positioned(
+                                                    top: 6,
+                                                    left: 10,
+                                                    child: p2pBadge,
+                                                  ),
+                                                ],
+                                              ),
+                                            );
+                                          },
+                                        );
+                                      }
+
+                                      return Column(
+                                        children: [
+                                          SizedBox(height: topPad),
+                                          Expanded(child: buildUpperCanvas()),
+                                          if (keyboardActive) ...[
+                                            ChuanyueCompactKeyboardBar(
+                                              onHideKeyboard: _cyCloseKeyboard,
+                                              onInputKey: (k) => inputModel.inputKey(k),
+                                              onSendCombo: _cySendCombo,
+                                            ),
+                                            SizedBox(height: bottomInset),
+                                          ] else ...[
+                                            if (showPad) ...[
+                                              GestureDetector(
+                                                behavior: HitTestBehavior.opaque,
+                                                onDoubleTap: () {
+                                                  setState(() => _cyPortraitSplitRatio = 0.54);
+                                                  ChuanyueRemotePreferences.setPortraitSplitRatio(widget.id, 0.54);
+                                                },
+                                                onVerticalDragUpdate: (d) {
+                                                  final deltaRatio = d.delta.dy / math.max(1.0, usableH);
+                                                  setState(() {
+                                                    _cyPortraitSplitRatio =
+                                                        (_cyPortraitSplitRatio + deltaRatio)
+                                                            .clamp(0.38, 0.72)
+                                                            .toDouble();
+                                                  });
+                                                },
+                                                onVerticalDragEnd: (_) {
+                                                  ChuanyueRemotePreferences.setPortraitSplitRatio(
+                                                      widget.id, _cyPortraitSplitRatio);
+                                                },
+                                                child: Container(
+                                                  height: handleH,
+                                                  color: const Color(0xFF0E121B),
+                                                  alignment: Alignment.center,
+                                                  child: Container(
+                                                    width: 44,
+                                                    height: 4,
+                                                    decoration: BoxDecoration(
+                                                      color: const Color(0xFF475569),
+                                                      borderRadius: BorderRadius.circular(2),
+                                                    ),
+                                                  ),
+                                                ),
+                                              ),
+                                              SizedBox(
+                                                height: padH,
+                                                child: ChuanyueVirtualTouchpad(
+                                                  ffi: gFFI,
+                                                  speed: _cyTouchpadSpeed,
+                                                  expandHeight: true,
+                                                  onSpeedChanged: _cySetTouchpadSpeed,
+                                                  onCollapse: () => _cySetTouchpadVisible(false),
+                                                ),
+                                              ),
+                                            ],
+                                            ChuanyuePortraitBottomBar(
+                                              ffi: gFFI,
+                                              touchpadVisible: _cyTouchpadVisible,
+                                              onOpenTextSender: _openChuanyueTextSender,
+                                              onToggleTouchpad: () =>
+                                                  _cySetTouchpadVisible(!_cyTouchpadVisible),
+                                              onShowDesktop: () =>
+                                                  _cySendCombo('VK_D', command: true),
+                                              onOpenKeyboard: openKeyboard,
+                                              onOpenDrawer: _openChuanyueSheet,
+                                            ),
+                                          ],
+                                        ],
+                                      );
+                                    },
+                                  ),
+                                );
+                              }
+
+                              return Container(
+                                color: MyTheme.canvasColor,
+                                child: Stack(
+                                  children: [
+                                    Positioned.fill(child: canvasChild),"""),
+        ("""    final padSpeed = ChuanyueRemotePreferences.getTouchpadSpeed(widget.id);
+    final savedTouch = ChuanyueRemotePreferences.getTouchMode(widget.id);""",
+         """    final padSpeed = ChuanyueRemotePreferences.getTouchpadSpeed(widget.id);
+    final splitRatio = ChuanyueRemotePreferences.getPortraitSplitRatio(widget.id);
+    final savedTouch = ChuanyueRemotePreferences.getTouchMode(widget.id);"""),
+        ("""      _cyTouchpadSpeed = padSpeed;
+    });
+  }""",
+         """      _cyTouchpadSpeed = padSpeed;
+      _cyPortraitSplitRatio = splitRatio;
+    });
+  }
+
+  void _cyReleaseStuckInputs() {
+    for (final k in const ['VK_CONTROL', 'VK_SHIFT', 'VK_MENU', 'VK_LWIN']) {
+      try {
+        bind.sessionInputKey(
+          sessionId: sessionId,
+          name: k,
+          down: false,
+          press: false,
+          alt: false,
+          ctrl: false,
+          shift: false,
+          command: false,
+        );
+      } catch (_) {}
+    }
+    try {
+      inputModel.resetModifiers();
+    } catch (_) {}
+    try {
+      inputModel.tapUp(MouseButtons.left);
+    } catch (_) {}
+  }
+
+  void _cyFlushPendingShare() {
+    if (_cyShareConsumed || !mounted || gFFI.ffiModel.pi.isSet.isFalse) return;
+    final task = ChuanyueShareQueue.takeForPeer(widget.id);
+    if (task == null) return;
+    _cyShareConsumed = true;
+    if (task.filePaths.isNotEmpty) {
+      for (final p in task.filePaths) {
+        final name = p.split(RegExp(r'[/\\\\]')).last;
+        final jobId = _cyShareJobSeq++;
+        _cyShareJobPaths[jobId] = p;
+        _cyShareJobNames[jobId] = name;
+        bind.sessionSendFiles(
+          sessionId: sessionId,
+          actId: jobId,
+          path: p,
+          to: '__CHUANYUE_RECEIVED__/$name',
+          fileNum: 0,
+          includeHidden: false,
+          isRemote: false,
+          isDir: false,
+        );
+      }
+      showToast('正在发送 ${task.filePaths.length} 个文件到远程桌面「川岳接收文件」...');
+    } else if (task.openTextSender && task.text.trim().isNotEmpty) {
+      Future.delayed(const Duration(milliseconds: 350), () {
+        if (!mounted) return;
+        showChuanyueTextSenderSheet(
+          context: context,
+          ffi: gFFI,
+          sessionId: sessionId,
+          onInputKey: (k) => inputModel.inputKey(k),
+          onSendCombo: _cySendCombo,
+          initialText: task.text,
+        );
+      });
+    }
+  }
+
+  void _cyHandleShareFileEvent(String name, Map<String, dynamic> evt) {
+    final jobId = int.tryParse((evt['id'] ?? '').toString());
+    if (jobId == null) return;
+    final fname = _cyShareJobNames[jobId] ?? '文件';
+    final srcPath = _cyShareJobPaths[jobId];
+    if (name == 'job_done') {
+      _cyShareJobNames.remove(jobId);
+      _cyShareJobPaths.remove(jobId);
+      _cyShareFallbackRetried.remove(jobId);
+      if (srcPath != null) {
+        ChuanyueShareQueue.cleanupTempFiles([srcPath]);
+      }
+      showToast('已发送「$fname」到远程电脑桌面');
+    } else if (name == 'job_error') {
+      final err = (evt['err'] ?? '').toString();
+      if (srcPath != null &&
+          !_cyShareFallbackRetried.contains(jobId) &&
+          (err.contains('__CHUANYUE_RECEIVED__') ||
+              err.contains('No such file') ||
+              err.contains('系统找不到指定'))) {
+        _cyShareFallbackRetried.add(jobId);
+        bind.sessionSendFiles(
+          sessionId: sessionId,
+          actId: jobId,
+          path: srcPath,
+          to: '__CHUANYUE_DESKTOP__/$fname',
+          fileNum: 0,
+          includeHidden: false,
+          isRemote: false,
+          isDir: false,
+        );
+        return;
+      }
+      _cyShareJobNames.remove(jobId);
+      _cyShareJobPaths.remove(jobId);
+      _cyShareFallbackRetried.remove(jobId);
+      if (srcPath != null) {
+        ChuanyueShareQueue.cleanupTempFiles([srcPath]);
+      }
+      showToast('分享发送失败（$fname）：$err');
+    }
+  }"""),
+        ("""  Future<void> _cyDisconnectAndExit() async {
+    _cyCloseKeyboard();
+    await SystemChrome.setPreferredOrientations([]);
+    closeConnection();
+  }""",
+         """  Future<void> _cyDisconnectAndExit() async {
+    _cyReleaseStuckInputs();
+    _cyCloseKeyboard();
+    await SystemChrome.setPreferredOrientations([]);
+    closeConnection();
+  }"""),
+    ], src)
+
+    # ---------- 12) 桌面端防卡键（失焦/切后台释放修饰键） ----------
+    edit("flutter/lib/desktop/pages/remote_page.dart", [
+        ("""    if (state == AppLifecycleState.resumed) {
+      _syncMacOSKeyboardGrab(reassert: true);
+    } else if (_macOSInputActive) {""",
+         """    if (state != AppLifecycleState.resumed) {
+      _cyReleaseDesktopModifiers();
+    }
+    if (state == AppLifecycleState.resumed) {
+      _syncMacOSKeyboardGrab(reassert: true);
+    } else if (_macOSInputActive) {"""),
+        ("""    if (_ffi.inputModel.relativeMouseMode.value) {
+      _ffi.inputModel.onWindowBlur();
+    }
+  }""",
+         """    _cyReleaseDesktopModifiers();
+    if (_ffi.inputModel.relativeMouseMode.value) {
+      _ffi.inputModel.onWindowBlur();
+    }
+  }
+
+  void _cyReleaseDesktopModifiers() {
+    for (final k in const ['VK_CONTROL', 'VK_SHIFT', 'VK_MENU', 'VK_LWIN']) {
+      try {
+        bind.sessionInputKey(
+          sessionId: sessionId,
+          name: k,
+          down: false,
+          press: false,
+          alt: false,
+          ctrl: false,
+          shift: false,
+          command: false,
+        );
+      } catch (_) {}
+    }
+    try {
+      _ffi.inputModel.resetModifiers();
+    } catch (_) {}
+  }"""),
+    ], src)
+
+    # ---------- 13) 被控端 Rust 防卡键兜底（input_service.rs + connection.rs） ----------
+    edit("src/server/input_service.rs", [
+        ("""fn fix_key_down_timeout(force: bool) {""",
+         """pub fn release_all_keys_on_disconnect() {
+    fix_key_down_timeout(true);
+}
+
+fn fix_key_down_timeout(force: bool) {"""),
+    ], src)
+
+    edit("src/server/connection.rs", [
+        ("""        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        self.release_pressed_modifiers();""",
+         """        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        {
+            self.release_pressed_modifiers();
+            super::input_service::release_all_keys_on_disconnect();
+        }"""),
+    ], src)
+
+    # ---------- 14) 被控端 CM 支持 __CHUANYUE_RECEIVED__/ 自动建文件夹与 _1 防覆盖 ----------
+    edit("src/ui_cm_interface.rs", [
+        ("""fn resolve_chuanyue_desktop_path(path: String) -> String {
+    const PREFIX_SLASH: &str = "__CHUANYUE_DESKTOP__/";
+    const PREFIX_BACKSLASH: &str = "__CHUANYUE_DESKTOP__\\\\";
+    let rel = if let Some(rest) = path.strip_prefix(PREFIX_SLASH) {
+        rest
+    } else if let Some(rest) = path.strip_prefix(PREFIX_BACKSLASH) {
+        rest
+    } else {
+        return path;
+    };
+    let mut dst = hbb_common::directories_next::UserDirs::new()
+        .and_then(|u| u.desktop_dir().map(|d| d.to_path_buf()))
+        .unwrap_or_else(|| {
+            let home = std::env::var_os("USERPROFILE")
+                .or_else(|| std::env::var_os("HOME"))
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("."));
+            home.join("Desktop")
+        });
+    for part in rel.split(['/', '\\\\']) {
+        if !part.is_empty() && part != "." && part != ".." {
+            dst.push(part);
+        }
+    }
+    dst.to_string_lossy().into_owned()
+}""",
+         """fn resolve_chuanyue_desktop_path(path: String) -> String {
+    const DESKTOP_SLASH: &str = "__CHUANYUE_DESKTOP__/";
+    const DESKTOP_BACKSLASH: &str = "__CHUANYUE_DESKTOP__\\\\";
+    const RECV_SLASH: &str = "__CHUANYUE_RECEIVED__/";
+    const RECV_BACKSLASH: &str = "__CHUANYUE_RECEIVED__\\\\";
+
+    let (is_received, rel) = if let Some(rest) = path.strip_prefix(RECV_SLASH) {
+        (true, rest)
+    } else if let Some(rest) = path.strip_prefix(RECV_BACKSLASH) {
+        (true, rest)
+    } else if let Some(rest) = path.strip_prefix(DESKTOP_SLASH) {
+        (false, rest)
+    } else if let Some(rest) = path.strip_prefix(DESKTOP_BACKSLASH) {
+        (false, rest)
+    } else {
+        return path;
+    };
+
+    let mut dst = hbb_common::directories_next::UserDirs::new()
+        .and_then(|u| u.desktop_dir().map(|d| d.to_path_buf()))
+        .unwrap_or_else(|| {
+            let home = std::env::var_os("USERPROFILE")
+                .or_else(|| std::env::var_os("HOME"))
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("."));
+            home.join("Desktop")
+        });
+
+    if is_received {
+        dst.push("川岳接收文件");
+        let _ = std::fs::create_dir_all(&dst);
+    }
+
+    for part in rel.split(['/', '\\\\']) {
+        if !part.is_empty() && part != "." && part != ".." {
+            dst.push(part);
+        }
+    }
+
+    if is_received && dst.exists() {
+        let parent = dst.parent().map(|p| p.to_path_buf()).unwrap_or_default();
+        let stem = dst
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("file")
+            .to_string();
+        let ext = dst
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(|s| format!(".{}", s))
+            .unwrap_or_default();
+        for idx in 1..=999 {
+            let candidate = parent.join(format!("{}_{}{}", stem, idx, ext));
+            if !candidate.exists() {
+                dst = candidate;
+                break;
+            }
+        }
+    }
+
+    dst.to_string_lossy().into_owned()
+}"""),
+    ], src)
+
+    # ---------- 15) Android 零权限「分享 → 川岳远程」（ACTION_SEND / ACTION_SEND_MULTIPLE） ----------
+    if android_controller_only:
+        edit("flutter/android/app/src/main/AndroidManifest.xml", [
+            ("""            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="chuanyueremote" />
+            </intent-filter>
+        </activity>""",
+             """            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="chuanyueremote" />
+            </intent-filter>
+
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="image/*" />
+                <data android:mimeType="video/*" />
+                <data android:mimeType="application/*" />
+                <data android:mimeType="text/*" />
+            </intent-filter>
+
+            <intent-filter>
+                <action android:name="android.intent.action.SEND_MULTIPLE" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="image/*" />
+                <data android:mimeType="video/*" />
+                <data android:mimeType="application/*" />
+            </intent-filter>
+        </activity>"""),
+        ], src)
+
+    edit("flutter/android/app/src/main/kotlin/com/carriez/flutter_hbb/MainActivity.kt", [
+        ("""        val rdClipboardManager: RdClipboardManager?
+            get() = _rdClipboardManager;
+    }""",
+         """        val rdClipboardManager: RdClipboardManager?
+            get() = _rdClipboardManager;
+        @Volatile
+        var pendingSharePayload: Map<String, Any>? = null
+    }"""),
+        ("""        if (_rdClipboardManager == null) {
+            _rdClipboardManager = RdClipboardManager(getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager)
+            FFI.setClipboardManager(_rdClipboardManager!!)
+        }
+    }""",
+         """        if (_rdClipboardManager == null) {
+            _rdClipboardManager = RdClipboardManager(getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager)
+            FFI.setClipboardManager(_rdClipboardManager!!)
+        }
+        handleIncomingShareIntent(intent)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleIncomingShareIntent(intent)
+    }
+
+    private fun handleIncomingShareIntent(intent: Intent?) {
+        if (intent == null) return
+        val action = intent.action ?: return
+        if (action != Intent.ACTION_SEND && action != Intent.ACTION_SEND_MULTIPLE) return
+
+        val files = ArrayList<String>()
+        val text = intent.getStringExtra(Intent.EXTRA_TEXT) ?: ""
+        val shareRoot = File(cacheDir, "cy_shared")
+        if (shareRoot.exists()) {
+            val cutoff = System.currentTimeMillis() - 2L * 3600L * 1000L
+            shareRoot.listFiles()?.forEach { child ->
+                if (child.lastModified() < cutoff) {
+                    child.deleteRecursively()
+                }
+            }
+        }
+        val batchDir = File(shareRoot, System.currentTimeMillis().toString())
+        batchDir.mkdirs()
+
+        val uris = ArrayList<Uri>()
+        if (action == Intent.ACTION_SEND) {
+            val single: Uri? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+            } else {
+                @Suppress("DEPRECATION")
+                intent.getParcelableExtra(Intent.EXTRA_STREAM)
+            }
+            if (single != null) uris.add(single)
+        } else {
+            val multi: ArrayList<Uri>? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM, Uri::class.java)
+            } else {
+                @Suppress("DEPRECATION")
+                intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM)
+            }
+            if (multi != null) uris.addAll(multi)
+        }
+
+        var totalBytes = 0L
+        val maxBytes = 200L * 1024L * 1024L
+        for (uri in uris.take(20)) {
+            try {
+                var displayName = "shared_${System.currentTimeMillis()}"
+                contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                    if (c.moveToFirst()) {
+                        val idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                        if (idx >= 0) {
+                            val n = c.getString(idx)
+                            if (!n.isNullOrBlank()) displayName = n
+                        }
+                    }
+                }
+                val safeName = displayName.replace(Regex("[\\\\/:*?\"<>|\\s]+"), "_").trim('_').ifEmpty { "shared_file" }
+                var outFile = File(batchDir, safeName)
+                var suffix = 1
+                while (outFile.exists() && suffix < 100) {
+                    val dot = safeName.lastIndexOf('.')
+                    val nextName = if (dot > 0) "${safeName.substring(0, dot)}_${suffix}${safeName.substring(dot)}" else "${safeName}_${suffix}"
+                    outFile = File(batchDir, nextName)
+                    suffix++
+                }
+                contentResolver.openInputStream(uri)?.use { input ->
+                    FileOutputStream(outFile).use { output ->
+                        val buf = ByteArray(8192)
+                        while (true) {
+                            val read = input.read(buf)
+                            if (read <= 0) break
+                            totalBytes += read
+                            if (totalBytes > maxBytes) {
+                                break
+                            }
+                            output.write(buf, 0, read)
+                        }
+                    }
+                }
+                if (totalBytes <= maxBytes && outFile.exists() && outFile.length() > 0) {
+                    files.add(outFile.absolutePath)
+                } else if (outFile.exists()) {
+                    outFile.delete()
+                }
+            } catch (e: Exception) {
+                Log.w(logTag, "share copy failed: ${e.message}")
+            }
+        }
+
+        if (files.isNotEmpty() || text.isNotBlank()) {
+            pendingSharePayload = mapOf(
+                "files" to files,
+                "text" to text
+            )
+            flutterMethodChannel?.invokeMethod("on_cy_shared_payload", pendingSharePayload)
+        }
+    }"""),
+        ("""                "try_sync_clipboard" -> {
+                    rdClipboardManager?.syncClipboard(true)
+                    result.success(true)
+                }""",
+         """                "try_sync_clipboard" -> {
+                    rdClipboardManager?.syncClipboard(true)
+                    result.success(true)
+                }
+                "cy_take_shared_payload" -> {
+                    val payload = pendingSharePayload
+                    pendingSharePayload = null
+                    result.success(payload)
+                }"""),
+    ], src)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--src", required=True, help="RustDesk 官方源码根目录")
@@ -7946,6 +10921,7 @@ def main():
     apply_v19_p2p_and_smooth_encode(src)
     if a.android_controller_only:
         apply_android_controller_only(src)
+    apply_v24_office_and_alias_fixes(src, android_controller_only=a.android_controller_only)
 
     bg = (0, 80, 143)
     if not a.skip_icons:
