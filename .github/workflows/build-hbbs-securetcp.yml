@@ -22,10 +22,10 @@ jobs:
           path: brand
           persist-credentials: false
 
-      - name: Setup pinned Rust toolchain
+      - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
         with:
-          toolchain: "1.81.0"
+          toolchain: "stable"
 
       - name: Checkout official rustdesk-server and merge pinned PR #706
         run: |

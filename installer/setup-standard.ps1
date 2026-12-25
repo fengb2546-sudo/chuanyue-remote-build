@@ -38,16 +38,13 @@ function Add-P2PFirewallRules {
     }
     try {
         Remove-P2PFirewallRules
-        foreach ($proto in @("TCP", "UDP")) {
-            New-NetFirewallRule -Name "${RulePrefix}Inbound-$proto" `
-                -DisplayName "川岳远程 P2P 加密直连 (Inbound $proto)" `
-                -Direction Inbound -Action Allow -Enabled True `
-                -Protocol $proto -Program $ProgramPath -Profile Private,Domain | Out-Null
-
-            New-NetFirewallRule -Name "${RulePrefix}Outbound-$proto" `
-                -DisplayName "川岳远程 P2P 加密直连 (Outbound $proto)" `
-                -Direction Outbound -Action Allow -Enabled True `
-                -Protocol $proto -Program $ProgramPath -Profile Any | Out-Null
+        foreach ($dir in @("Inbound", "Outbound")) {
+            foreach ($proto in @("TCP", "UDP")) {
+                New-NetFirewallRule -Name "${RulePrefix}$dir-$proto" `
+                    -DisplayName "川岳远程 P2P 加密直连 ($dir $proto)" `
+                    -Direction $dir -Action Allow -Enabled True `
+                    -Protocol $proto -Program $ProgramPath -Profile Any | Out-Null
+            }
         }
         Write-Log "Configured TCP/UDP P2P firewall rules for $ProgramPath"
     } catch {

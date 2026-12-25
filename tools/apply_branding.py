@@ -267,7 +267,6 @@ def apply_android_controller_only(src: Path):
         android:icon="@mipmap/ic_launcher"
         android:label="@string/app_name"
         android:roundIcon="@mipmap/ic_launcher_round"
-        android:extractNativeLibs="true"
         android:supportsRtl="true">
 
         <activity
@@ -1058,7 +1057,7 @@ async fn handle_fs("""),
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Text('远程电脑桌面已存在同名文件：\n$rawPath\n是否覆盖原有文件？'),
+                Text('远程电脑桌面已存在同名文件：\\n$rawPath\\n是否覆盖原有文件？'),
                 const SizedBox(height: 10),
                 Row(
                   children: [
@@ -1118,22 +1117,25 @@ async fn handle_fs("""),
   final savedUser = bind.mainGetLocalOption(key: 'cy_saved_user');
   final savedPassRaw = bind.mainGetLocalOption(key: 'cy_saved_pass');
   var savedPass = '';
-  if (savedPassRaw.startsWith('dpapi1:')) {
+  if (isWindows && savedPassRaw.startsWith('dpapi1:')) {
     try {
       savedPass = await bind.cyUnsealSecret(sealed: savedPassRaw);
     } catch (_) {}
-  } else if (savedPassRaw.isNotEmpty) {
-    // 一次性自动迁移并擦除旧版明文 Base64 密码
+  } else if (savedPassRaw.isNotEmpty && !savedPassRaw.startsWith('dpapi1:')) {
     try {
       savedPass = utf8.decode(base64Decode(savedPassRaw));
-      final migrated = await bind.cySealSecret(plain: savedPass);
-      await bind.mainSetLocalOption(key: 'cy_saved_pass', value: migrated);
-    } catch (_) {
-      await bind.mainSetLocalOption(key: 'cy_saved_pass', value: '');
-    }
+      if (isWindows && savedPass.isNotEmpty) {
+        final migrated = await bind.cySealSecret(plain: savedPass);
+        if (migrated.startsWith('dpapi1:') &&
+            await bind.cyUnsealSecret(sealed: migrated) == savedPass) {
+          await bind.mainSetLocalOption(key: 'cy_saved_pass', value: migrated);
+        }
+      }
+    } catch (_) {}
   }
   final initUser = UserModel.getLocalUserInfo()?['name'] ?? '';
-  var rememberCreds = bind.mainGetLocalOption(key: 'cy_remember_creds') == 'Y';
+  final remOpt = bind.mainGetLocalOption(key: 'cy_remember_creds');
+  var rememberCreds = remOpt == 'Y' || (remOpt.isEmpty && savedPassRaw.isNotEmpty);
   var username =
       TextEditingController(text: initUser.isNotEmpty ? initUser : savedUser);
   var password = TextEditingController(text: savedPass);"""),
@@ -1143,10 +1145,18 @@ async fn handle_fs("""),
             await bind.mainSetLocalOption(key: 'cy_remember_creds', value: 'Y');
             await bind.mainSetLocalOption(
                 key: 'cy_saved_user', value: username.text.trim());
-            final sealedPass = await bind.cySealSecret(plain: password.text);
-            await bind.mainSetLocalOption(
-                key: 'cy_saved_pass',
-                value: sealedPass);
+            if (isWindows) {
+              final sealedPass = await bind.cySealSecret(plain: password.text);
+              if (sealedPass.startsWith('dpapi1:') &&
+                  await bind.cyUnsealSecret(sealed: sealedPass) == password.text) {
+                await bind.mainSetLocalOption(
+                    key: 'cy_saved_pass', value: sealedPass);
+              }
+            } else {
+              await bind.mainSetLocalOption(
+                  key: 'cy_saved_pass',
+                  value: base64Encode(utf8.encode(password.text)));
+            }
           } else {
             await bind.mainSetLocalOption(key: 'cy_remember_creds', value: 'N');
             await bind.mainSetLocalOption(key: 'cy_saved_user', value: '');
@@ -1203,24 +1213,28 @@ async fn handle_fs("""),
         return;
       }""",
          """      if (status == 401 || status == 400) {
-        if (status == 401 &&
-            !_silentReloginInFlight &&
-            bind.mainGetLocalOption(key: 'cy_remember_creds') == 'Y') {
+        final remOpt = bind.mainGetLocalOption(key: 'cy_remember_creds');
+        final savedPassRaw = bind.mainGetLocalOption(key: 'cy_saved_pass');
+        final canAutoRelogin =
+            remOpt == 'Y' || (remOpt.isEmpty && savedPassRaw.isNotEmpty);
+        if (status == 401 && !_silentReloginInFlight && canAutoRelogin) {
           final savedUser = bind.mainGetLocalOption(key: 'cy_saved_user').trim();
-          final savedPassRaw = bind.mainGetLocalOption(key: 'cy_saved_pass');
           var savedPass = '';
-          if (savedPassRaw.startsWith('dpapi1:')) {
+          if (isWindows && savedPassRaw.startsWith('dpapi1:')) {
             try {
               savedPass = await bind.cyUnsealSecret(sealed: savedPassRaw);
             } catch (_) {}
-          } else if (savedPassRaw.isNotEmpty) {
+          } else if (savedPassRaw.isNotEmpty && !savedPassRaw.startsWith('dpapi1:')) {
             try {
               savedPass = utf8.decode(base64Decode(savedPassRaw));
-              final migrated = await bind.cySealSecret(plain: savedPass);
-              await bind.mainSetLocalOption(key: 'cy_saved_pass', value: migrated);
-            } catch (_) {
-              await bind.mainSetLocalOption(key: 'cy_saved_pass', value: '');
-            }
+              if (isWindows && savedPass.isNotEmpty) {
+                final migrated = await bind.cySealSecret(plain: savedPass);
+                if (migrated.startsWith('dpapi1:') &&
+                    await bind.cyUnsealSecret(sealed: migrated) == savedPass) {
+                  await bind.mainSetLocalOption(key: 'cy_saved_pass', value: migrated);
+                }
+              }
+            } catch (_) {}
           }
           if (savedUser.isNotEmpty && savedPass.isNotEmpty) {
             _silentReloginInFlight = true;
@@ -1452,9 +1466,8 @@ class _ChuanyueUpdateDialogState extends State<_ChuanyueUpdateDialog> {{
     }}
 
     if (!kIsWeb && Platform.isWindows) {{
-      if (widget.expectedSha256.isNotEmpty &&
-          !RegExp(r'^[a-f0-9]{{64}}$').hasMatch(widget.expectedSha256)) {{
-        setState(() => _status = '更新清单中的 SHA-256 校验格式无效，已中止安装');
+      if (!RegExp(r'^[a-f0-9]{{64}}$').hasMatch(widget.expectedSha256)) {{
+        setState(() => _status = '更新清单缺少有效的 SHA-256 校验值，已拒绝自动安装');
         return;
       }}
       setState(() {{
@@ -1468,7 +1481,7 @@ class _ChuanyueUpdateDialogState extends State<_ChuanyueUpdateDialog> {{
       try {{
         final baseLocal = Platform.environment['LOCALAPPDATA'];
         final updDir = (baseLocal != null && baseLocal.isNotEmpty)
-            ? Directory('$baseLocal\\ChuanyueRemote\\updates')
+            ? Directory('$baseLocal/ChuanyueRemote/updates')
             : await Directory.systemTemp.createTemp('cy_upd_');
         if (!await updDir.exists()) {{
           await updDir.create(recursive: true);
@@ -1476,9 +1489,9 @@ class _ChuanyueUpdateDialogState extends State<_ChuanyueUpdateDialog> {{
         final safeVer =
             widget.version.replaceAll(RegExp(r'[^a-zA-Z0-9._-]'), '_');
         final partFile =
-            File('${{updDir.path}}\\ChuanyueRemote-update-$safeVer.exe.part');
+            File('${{updDir.path}}/ChuanyueRemote-update-$safeVer.exe.part');
         final finalFile =
-            File('${{updDir.path}}\\ChuanyueRemote-update-$safeVer.exe');
+            File('${{updDir.path}}/ChuanyueRemote-update-$safeVer.exe');
 
         int existingBytes =
             await partFile.exists() ? await partFile.length() : 0;
@@ -1495,7 +1508,10 @@ class _ChuanyueUpdateDialogState extends State<_ChuanyueUpdateDialog> {{
           throw HttpException('HTTP ${{resp.statusCode}}');
         }}
 
-        final isResume = resp.statusCode == 206;
+        final contentRange =
+            (resp.headers.value(HttpHeaders.contentRangeHeader) ?? '').trim();
+        final isResume = resp.statusCode == 206 &&
+            contentRange.startsWith('bytes $existingBytes-');
         if (!isResume) {{
           existingBytes = 0;
         }}
@@ -1503,6 +1519,9 @@ class _ChuanyueUpdateDialogState extends State<_ChuanyueUpdateDialog> {{
         final total = contentLen > 0 ? existingBytes + contentLen : -1;
         if (total > 0 && total < 5 * 1024 * 1024) {{
           throw const FileSystemException('服务端返回安装包体积异常，已中止执行');
+        }}
+        if (total > 200 * 1024 * 1024) {{
+          throw const FileSystemException('服务端返回安装包体积超过安全上限，已中止执行');
         }}
 
         final sink = partFile.openWrite(
@@ -1512,10 +1531,13 @@ class _ChuanyueUpdateDialogState extends State<_ChuanyueUpdateDialog> {{
           await for (final chunk in resp.timeout(const Duration(seconds: 45))) {{
             sink.add(chunk);
             received += chunk.length;
+            if (received > 200 * 1024 * 1024) {{
+              throw const FileSystemException('下载字节数超过安全上限，已中止');
+            }}
             if (mounted) {{
               setState(() {{
                 _progress =
-                    total > 0 ? (received / total).clamp(0.0, 1.0) : 0;
+                    total > 0 ? (received / total).clamp(0.0, 1.0).toDouble() : 0.0;
                 final mb = (received / (1024 * 1024)).toStringAsFixed(1);
                 _status = total > 0
                     ? '正在下载：$mb MB (${{(_progress * 100).toStringAsFixed(0)}}%)'
@@ -1546,27 +1568,14 @@ class _ChuanyueUpdateDialogState extends State<_ChuanyueUpdateDialog> {{
           throw const FileSystemException('下载文件不是有效的 Windows 安装程序，已清理');
         }}
 
-        if (widget.expectedSha256.isNotEmpty) {{
-          if (mounted) {{
-            setState(() => _status = '正在校验安装包 SHA-256 签名完整性...');
-          }}
-          final hashRes = await Process.run(
-            'powershell.exe',
-            const [
-              '-NoProfile',
-              '-NonInteractive',
-              '-Command',
-              '(Get-FileHash -LiteralPath \$env:CY_PART_FILE -Algorithm SHA256).Hash',
-            ],
-            environment: {{'CY_PART_FILE': partFile.path}},
-            runInShell: false,
-          );
-          final actualHash =
-              (hashRes.stdout ?? '').toString().trim().toLowerCase();
-          if (hashRes.exitCode != 0 || actualHash != widget.expectedSha256) {{
-            await partFile.delete();
-            throw const FileSystemException('安装包 SHA-256 校验未通过，已拒绝运行并清理');
-          }}
+        if (mounted) {{
+          setState(() => _status = '正在校验安装包 SHA-256 完整性...');
+        }}
+        final actualHash =
+            (await bind.cySha256File(path: partFile.path)).trim().toLowerCase();
+        if (actualHash.length != 64 || actualHash != widget.expectedSha256) {{
+          await partFile.delete();
+          throw const FileSystemException('安装包 SHA-256 校验未通过，已拒绝运行并清理');
         }}
 
         if (await finalFile.exists()) {{
@@ -6712,29 +6721,25 @@ def apply_v10_performance_clean(src: Path):
     edit("libs/scrap/src/common/vpxcodec.rs", [
         ("""                c.rc_dropframe_thresh = 25;
                 c.g_threads = codec_thread_num(64) as _;""",
-         """                // chuanyue v23: physical-core aware VP8 threads (4 threads on 6C/12T i5-10400F avoids SMT barrier stalls under Blender load)
-                c.rc_dropframe_thresh = 10;
+         """                c.rc_dropframe_thresh = 0;
                 #[cfg(windows)]
                 {
                     let auto_t = codec_thread_num(64);
-                    let logical_cpus = std::thread::available_parallelism()
+                    let cpus = std::thread::available_parallelism()
                         .map(|n| n.get())
-                        .unwrap_or(4);
-                    let approx_phys = (logical_cpus / 2).max(2);
-                    let target = if approx_phys >= 8 {
-                        auto_t.max(4).min(6)
-                    } else if approx_phys >= 6 {
-                        4
-                    } else if approx_phys >= 4 {
-                        auto_t.max(2).min(3)
+                        .unwrap_or(2);
+                    let target = if cpus >= 8 {
+                        auto_t.max(6)
+                    } else if cpus >= 4 {
+                        auto_t.max(2)
                     } else {
-                        auto_t.min(2)
+                        auto_t
                     };
-                    c.g_threads = target as _;
+                    c.g_threads = target.min(8) as _;
                 }
                 #[cfg(not(windows))]
                 {
-                    c.g_threads = codec_thread_num(64).min(6) as _;
+                    c.g_threads = codec_thread_num(64) as _;
                 }"""),
     ], src)
 
@@ -6825,12 +6830,12 @@ pub async fn new_direct_udp_for_unverified(
     edit("libs/scrap/src/common/vpxcodec.rs", [
         ("""                c.rc_end_usage = vpx_rc_mode::VPX_CBR;""",
          """                c.rc_end_usage = vpx_rc_mode::VPX_CBR;
-                // chuanyue v23: low-latency VBV (300/500/750ms) prevents >1s queue buildup on cross-ISP / low-bandwidth relay
-                c.rc_undershoot_pct = 90;
-                c.rc_overshoot_pct = 35;
-                c.rc_buf_initial_sz = 300;
-                c.rc_buf_optimal_sz = 500;
-                c.rc_buf_sz = 750;"""),
+                // chuanyue v19: wider VBV buffer + zero dropframe to prevent GT1030/SW VP8 stutter on fast scroll
+                c.rc_undershoot_pct = 85;
+                c.rc_overshoot_pct = 100;
+                c.rc_buf_initial_sz = 400;
+                c.rc_buf_optimal_sz = 800;
+                c.rc_buf_sz = 1200;"""),
         ("""                } else if config.codec == VpxVideoCodecId::VP8 {
                     // https://github.com/webmproject/libvpx/blob/972149cafeb71d6f08df89e91a0130d6a38c4b15/vpx/vp8cx.h#L172
                     // https://groups.google.com/a/webmproject.org/g/webm-discuss/c/DJhSrmfQ61M
@@ -6839,7 +6844,7 @@ pub async fn new_direct_udp_for_unverified(
          """                } else if config.codec == VpxVideoCodecId::VP8 {
                     // chuanyue v13: faster realtime CPUUSED=14, multi-core token partitions & balanced static macroblock skip
                     call_vpx!(vpx_codec_control_(&mut ctx, VP8E_SET_CPUUSED as _, 14 as c_int,));
-                    let token_parts: c_int = if c.g_threads >= 6 {
+                    let token_parts: c_int = if c.g_threads >= 4 {
                         2
                     } else if c.g_threads >= 2 {
                         1
@@ -6889,8 +6894,7 @@ pub async fn new_direct_udp_for_unverified(
                     return Some(true);
                 }
             }""",
-         """            let queue_limit = std::cmp::max(3, decode_fps / 4).min(8);
-            if len > 2 && last_auto_fps > limited_fps || len > queue_limit {
+         """            if len > 2 && last_auto_fps > limited_fps || len > std::cmp::max(3, decode_fps / 2) {
                 ctl.idle_counter = 0;
                 return Some(false);
             }
@@ -7071,7 +7075,6 @@ def apply_v13_direct_and_encoder(src: Path, host: str):
     #[cfg(windows)]
     struct WinVideoThreadBoostGuard {
         prev_prio: i32,
-        mmcss_handle: *mut std::ffi::c_void,
     }
     #[cfg(windows)]
     impl Drop for WinVideoThreadBoostGuard {
@@ -7080,14 +7083,7 @@ def apply_v13_direct_and_encoder(src: Path, host: str):
                 fn GetCurrentThread() -> *mut std::ffi::c_void;
                 fn SetThreadPriority(h_thread: *mut std::ffi::c_void, n_priority: i32) -> i32;
             }
-            #[link(name = "avrt")]
-            extern "system" {
-                fn AvRevertMmThreadCharacteristics(avrt_handle: *mut std::ffi::c_void) -> i32;
-            }
             unsafe {
-                if !self.mmcss_handle.is_null() {
-                    AvRevertMmThreadCharacteristics(self.mmcss_handle);
-                }
                 if self.prev_prio != i32::MIN {
                     SetThreadPriority(GetCurrentThread(), self.prev_prio);
                 }
@@ -7101,30 +7097,12 @@ def apply_v13_direct_and_encoder(src: Path, host: str):
             fn GetThreadPriority(h_thread: *mut std::ffi::c_void) -> i32;
             fn SetThreadPriority(h_thread: *mut std::ffi::c_void, n_priority: i32) -> i32;
         }
-        #[link(name = "avrt")]
-        extern "system" {
-            fn AvSetMmThreadCharacteristicsW(
-                task_name: *const u16,
-                task_index: *mut u32,
-            ) -> *mut std::ffi::c_void;
-        }
         let cur = GetCurrentThread();
         let prev = GetThreadPriority(cur);
-        let task: [u16; 9] = [
-            b'P' as u16, b'l' as u16, b'a' as u16, b'y' as u16,
-            b'b' as u16, b'a' as u16, b'c' as u16, b'k' as u16, 0,
-        ];
-        let mut idx: u32 = 0;
-        let mmcss = AvSetMmThreadCharacteristicsW(task.as_ptr(), &mut idx);
         let ok = SetThreadPriority(cur, 1);
-        log::info!(
-            "[CY-PERF] video thread boost above_normal={} mmcss={}",
-            ok != 0,
-            !mmcss.is_null()
-        );
+        log::info!("[CY-PERF] video thread boost above_normal={}", ok != 0);
         WinVideoThreadBoostGuard {
             prev_prio: if prev == 0x7fffffff { i32::MIN } else { prev },
-            mmcss_handle: mmcss,
         }
     };"""),
         ("""        Err(e) => {
@@ -7349,8 +7327,7 @@ def apply_v16_reconnect_and_punch(src: Path):
                 }"""),
         ("""        let round = connection_round_state_lock.new_round();
         drop(connection_round_state_lock);""",
-         """        connection_round_state_lock.state = ConnectionState::Connecting;
-        let round = connection_round_state_lock.new_round();
+         """        let round = connection_round_state_lock.new_round();
         drop(connection_round_state_lock);
         log::info!("[CY-RECONNECT] accepted round={} force_relay={}", round, force_relay);"""),
         ("""    #[cfg(not(feature = "flutter"))]
@@ -7557,6 +7534,24 @@ pub fn cy_unseal_secret(sealed: String) -> String {
     #[cfg(not(windows))]
     let _ = sealed;
     String::new()
+}
+
+pub fn cy_sha256_file(path: String) -> String {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    let Ok(mut f) = std::fs::File::open(&path) else {
+        return String::new();
+    };
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 65536];
+    loop {
+        match f.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => hasher.update(&buf[..n]),
+            Err(_) => return String::new(),
+        }
+    }
+    hex::encode(hasher.finalize())
 }"""),
     ], src)
 
@@ -7715,7 +7710,6 @@ async fn race_transports_ranked<'a, T: 'a>(
     let mut held: Option<(u8, T)> = None;
     let mut preferred_err: Option<hbb_common::anyhow::Error> = None;
     let mut others_err: Option<hbb_common::anyhow::Error> = None;
-    let hard_deadline = Instant::now() + Duration::from_millis(relay_hold_ms);
     let window = tokio::time::sleep(Duration::from_millis(relay_hold_ms));
     tokio::pin!(window);
     let mut window_started = false;
@@ -7744,8 +7738,7 @@ async fn race_transports_ranked<'a, T: 'a>(
                         if should_replace {
                             let hold_ms = if r == 1 { direct_tcp_hold_ms } else { relay_hold_ms };
                             held = Some((r, conn));
-                            let target_dl = (Instant::now() + Duration::from_millis(hold_ms)).min(hard_deadline);
-                            window.as_mut().reset(target_dl);
+                            window.as_mut().reset(Instant::now() + Duration::from_millis(hold_ms));
                             window_started = true;
                         }
                     }
@@ -7793,8 +7786,7 @@ async fn race_transports_ranked<'a, T: 'a>(
                         if should_replace {
                             let hold_ms = if r == 1 { direct_tcp_hold_ms } else { relay_hold_ms };
                             held = Some((r, conn));
-                            let target_dl = (Instant::now() + Duration::from_millis(hold_ms)).min(hard_deadline);
-                            window.as_mut().reset(target_dl);
+                            window.as_mut().reset(Instant::now() + Duration::from_millis(hold_ms));
                             window_started = true;
                         }
                         if !unfinished.is_empty() {

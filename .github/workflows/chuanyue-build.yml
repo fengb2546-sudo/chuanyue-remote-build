@@ -321,16 +321,12 @@ jobs:
           cd out
           SETUP_FILE="${APP_NAME}-${UPSTREAM_TAG}-v23-Setup.exe"
           SETUP_SHA="$(sha256sum "$SETUP_FILE" | awk '{print $1}')"
-          cat > latest.json.template <<JSONEOF
+          cat > windows-release.json <<JSONEOF
           {
-            "build": 23,
             "windows_build": 23,
-            "android_build": 23,
             "version": "${UPSTREAM_TAG}-v23",
             "windows_exe_url": "https://${PUB_HOST}/releases/${SETUP_FILE}",
-            "windows_sha256": "${SETUP_SHA}",
-            "android_apk_url": "https://${PUB_HOST}/releases/${APP_NAME}-${UPSTREAM_TAG}-v23-controller-aarch64.apk",
-            "notes": "v23 安全加固与 i5-10400F 满载 60FPS 流畅度优化版"
+            "windows_sha256": "${SETUP_SHA}"
           }
           JSONEOF
           sha256sum * | tee SHA256SUMS.txt

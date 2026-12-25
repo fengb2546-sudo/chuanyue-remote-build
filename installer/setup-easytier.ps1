@@ -307,9 +307,10 @@ function Provision-FromServer {
         current_ipv4 = $curIp
     }
     $reqJson = $reqObj | ConvertTo-Json -Compress
-    $tmpResp = Join-Path $InstallDir ("cy_resp_" + [Guid]::NewGuid().ToString("N") + ".json")
+    $tmpReq = Join-Path $env:TEMP ("cy_req_" + [Guid]::NewGuid().ToString("N") + ".json")
+    $tmpResp = Join-Path $env:TEMP ("cy_resp_" + [Guid]::NewGuid().ToString("N") + ".json")
     try {
-        icacls $InstallDir /inheritance:r /grant:r "SYSTEM:(OI)(CI)(F)" "Administrators:(OI)(CI)(F)" "Users:(RX)" | Out-Null
+        Write-Utf8NoBom -Path $tmpReq -Text $reqJson
         $curlArgs = @(
             "--noproxy", "*",
             "-sS",
@@ -322,10 +323,10 @@ function Provision-FromServer {
             $curlArgs += @("-H", ("Authorization: Bearer " + $Token))
         }
         $curlArgs += @(
-            "--data-binary", "@-",
+            "--data-binary", ("@" + $tmpReq),
             $ProvisionUrl
         )
-        $httpCode = ($reqJson | & curl.exe @curlArgs) | Out-String
+        $httpCode = (& curl.exe @curlArgs) | Out-String
         $httpCode = $httpCode.Trim()
         if (-not (Test-Path $tmpResp)) {
             return @{ Ok = $false; Error = "网络请求未收到响应" }
@@ -349,7 +350,7 @@ function Provision-FromServer {
         Write-Log "Provision exception: $($_.Exception.Message)"
         return @{ Ok = $false; Error = $_.Exception.Message }
     } finally {
-        Remove-Item -Path $tmpResp -Force -ErrorAction SilentlyContinue
+        Remove-Item -Path $tmpReq, $tmpResp -Force -ErrorAction SilentlyContinue
     }
 }
 
