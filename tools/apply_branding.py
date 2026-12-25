@@ -10028,7 +10028,7 @@ class _ChuanyueTextSenderSheetState extends State<_ChuanyueTextSenderSheet> {
     # ---------- 10) 手机端操作抽屉新增「一键脱敏排障报告」 ----------
     edit("flutter/lib/mobile/widgets/chuanyue_mobile_remote_ui.dart", [
         ("import 'chuanyue_remote_preferences.dart';",
-         "import 'package:flutter_hbb/common/widgets/chuanyue_diag_report.dart';\nimport 'chuanyue_remote_preferences.dart';"),
+         "import 'package:flutter_hbb/common/shared_state.dart';\nimport 'package:flutter_hbb/common/widgets/chuanyue_diag_report.dart';\nimport 'chuanyue_remote_preferences.dart';"),
         ("""                      listTile(
                         icon: Icons.apps_rounded,
                         title: '文件传输 / 音频 / 更多功能',
@@ -10547,11 +10547,13 @@ class _ChuanyueTextSenderSheetState extends State<_ChuanyueTextSenderSheet> {
     if (state == AppLifecycleState.resumed) {
       _syncMacOSKeyboardGrab(reassert: true);
     } else if (_macOSInputActive) {"""),
-        ("""    if (_ffi.inputModel.relativeMouseMode.value) {
+        ("""    // The cursor will be re-hidden and re-centered when window regains focus.
+    if (_ffi.inputModel.relativeMouseMode.value) {
       _ffi.inputModel.onWindowBlur();
     }
   }""",
-         """    _cyReleaseDesktopModifiers();
+         """    // The cursor will be re-hidden and re-centered when window regains focus.
+    _cyReleaseDesktopModifiers();
     if (_ffi.inputModel.relativeMouseMode.value) {
       _ffi.inputModel.onWindowBlur();
     }
@@ -10576,7 +10578,7 @@ class _ChuanyueTextSenderSheetState extends State<_ChuanyueTextSenderSheet> {
       _ffi.inputModel.resetModifiers();
     } catch (_) {}
   }"""),
-    ], src)
+    ], src, single_match=True)
 
     # ---------- 13) 被控端 Rust 防卡键兜底（input_service.rs + connection.rs） ----------
     edit("src/server/input_service.rs", [
