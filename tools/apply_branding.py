@@ -10807,7 +10807,11 @@ fn fix_key_down_timeout(force: bool) {"""),
                         }
                     }
                 }
-                val safeName = displayName.replace(Regex("[\\\\/:*?\"<>|\\s]+"), "_").trim('_').ifEmpty { "shared_file" }
+                val safeName = buildString {
+                    for (ch in displayName) {
+                        if (ch.isWhitespace() || ch in charArrayOf('\\\\', '/', ':', '*', '?', '"', '<', '>', '|')) append('_') else append(ch)
+                    }
+                }.trim('_').ifEmpty { "shared_file" }
                 var outFile = File(batchDir, safeName)
                 var suffix = 1
                 while (outFile.exists() && suffix < 100) {
